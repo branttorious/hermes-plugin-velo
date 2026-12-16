@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hermes-plugin-tach"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight Hermes Agent plugin measuring LLM tok/s, TTFT, latency, and token counts."
 readme = "README.md"
 license = { text = "MIT" }

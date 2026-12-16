@@ -34,7 +34,7 @@ def test_plugin_yaml_and_pyproject_versions_match_code() -> None:
 
 
 def test_upgrade_fallback_handles_missing_and_unknown_keys() -> None:
-    # Simulate an older v0.0.x config that only set show_footer plus a deprecated key
+    # Simulate an older v0.1.0 config that lacks v0.2.0 keys and has a deprecated key
     legacy_config = {
         "show_footer": False,
         "deprecated_legacy_option": "should_be_ignored",
@@ -44,13 +44,15 @@ def test_upgrade_fallback_handles_missing_and_unknown_keys() -> None:
     cfg = TachConfig.from_mapping(legacy_config, env={})
 
     assert cfg.show_footer is False
-    # All newly introduced keys fall back gracefully to typed defaults
+    # All newly introduced v0.2.0 keys fall back gracefully to typed defaults
     assert cfg.enabled is True
-    assert cfg.footer_prefix == "\n\n---\n"
-    assert cfg.include_model_in_footer is False
+    assert cfg.footer_style == "rich"
+    assert cfg.show_speed_icon is True
+    assert cfg.footer_prefix == "\n\n"
+    assert cfg.include_model_in_footer is True
     assert cfg.include_token_breakdown is False
-    assert cfg.estimate_tokens_fallback is False
-    assert cfg.jsonl_log_enabled is False
+    assert cfg.estimate_tokens_fallback is True
+    assert cfg.jsonl_log_enabled is True
     assert cfg.jsonl_log_path == ""
     assert cfg.log_queue_maxsize == 1024
 
@@ -58,17 +60,19 @@ def test_upgrade_fallback_handles_missing_and_unknown_keys() -> None:
 def test_upgrade_fallback_handles_corrupted_types_gracefully() -> None:
     malformed = {
         "enabled": "not-a-bool",
+        "footer_style": "neon-rainbow-invalid",
         "log_queue_maxsize": -50,
         "footer_prefix": ["invalid", "list"],
-        "jsonl_log_enabled": "yes",  # valid string coercion
+        "jsonl_log_enabled": "no",  # valid string coercion
     }
 
     cfg = TachConfig.from_mapping(malformed, env={})
 
     assert cfg.enabled is True  # default restored
+    assert cfg.footer_style == "rich"  # default restored
     assert cfg.log_queue_maxsize == 1024  # default restored
-    assert cfg.footer_prefix == "\n\n---\n"  # default restored
-    assert cfg.jsonl_log_enabled is True  # coerced from "yes"
+    assert cfg.footer_prefix == "\n\n"  # default restored
+    assert cfg.jsonl_log_enabled is False  # coerced from "no"
 
 
 def test_env_overrides_take_precedence_over_file_and_ctx(tmp_path: Path) -> None:
@@ -83,7 +87,7 @@ def test_env_overrides_take_precedence_over_file_and_ctx(tmp_path: Path) -> None
                             "settings": {
                                 "show_footer": True,
                                 "jsonl_log_enabled": False,
-                                "include_model_in_footer": True,
+                                "footer_style": "minimal",
                             }
                         }
                     }
@@ -106,7 +110,7 @@ def test_env_overrides_take_precedence_over_file_and_ctx(tmp_path: Path) -> None
     cfg, data_dir = load_config(ctx, env=env)
 
     assert data_dir == hermes_home / "plugin-data" / "tach"
-    assert cfg.include_model_in_footer is True  # from config.yaml
+    assert cfg.footer_style == "minimal"  # from config.yaml
     assert cfg.show_footer is False  # ctx overrides config.yaml
     assert cfg.jsonl_log_enabled is True  # env overrides all
     assert cfg.log_queue_maxsize == 256

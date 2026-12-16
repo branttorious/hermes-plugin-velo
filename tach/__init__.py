@@ -2,7 +2,15 @@
 
 from .config import PLUGIN_NAME, PLUGIN_VERSION, TachConfig, load_config
 from .logger import AsyncJsonlWriter
-from .metrics import TokenUsage, TurnMetrics, TurnState, compute_turn_metrics
+from .metrics import (
+    TokenUsage,
+    TurnMetrics,
+    TurnState,
+    compute_turn_metrics,
+    estimate_token_count,
+    format_last_report,
+    format_summary_report,
+)
 from .plugin import TachPlugin, register
 
 __version__ = PLUGIN_VERSION
@@ -18,6 +26,9 @@ __all__ = [
     "TurnMetrics",
     "TurnState",
     "compute_turn_metrics",
+    "estimate_token_count",
+    "format_last_report",
+    "format_summary_report",
     "load_config",
     "register",
 ]

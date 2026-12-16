@@ -11,15 +11,18 @@ from typing import Any, Mapping, Optional
 logger = logging.getLogger(__name__)
 
 PLUGIN_NAME = "tach"
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.2.0"
 
 _ENV_PREFIX = "HERMES_TACH_"
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off"})
+_FOOTER_STYLES = frozenset({"rich", "compact", "minimal"})
 
 _CONFIG_KEYS = (
     "enabled",
     "show_footer",
+    "footer_style",
+    "show_speed_icon",
     "footer_prefix",
     "include_model_in_footer",
     "include_token_breakdown",
@@ -77,6 +80,21 @@ def _coerce_str(value: Any, default: str, key: str) -> str:
     return default
 
 
+def _coerce_enum(value: Any, allowed: frozenset[str], default: str, key: str) -> str:
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in allowed:
+            return normalized
+    logger.warning(
+        "tach: invalid option for config key %r (%r); expected one of %s, using default %r",
+        key,
+        value,
+        sorted(allowed),
+        default,
+    )
+    return default
+
+
 @dataclass(frozen=True)
 class TachConfig:
     """Validated, immutable runtime configuration for the tach plugin.
@@ -87,11 +105,13 @@ class TachConfig:
 
     enabled: bool = True
     show_footer: bool = True
-    footer_prefix: str = "\n\n---\n"
-    include_model_in_footer: bool = False
+    footer_style: str = "rich"
+    show_speed_icon: bool = True
+    footer_prefix: str = "\n\n"
+    include_model_in_footer: bool = True
     include_token_breakdown: bool = False
-    estimate_tokens_fallback: bool = False
-    jsonl_log_enabled: bool = False
+    estimate_tokens_fallback: bool = True
+    jsonl_log_enabled: bool = True
     jsonl_log_path: str = ""
     log_queue_maxsize: int = 1024
 
@@ -123,6 +143,16 @@ class TachConfig:
             show_footer=_coerce_bool(merged["show_footer"], defaults.show_footer, "show_footer")
             if "show_footer" in merged
             else defaults.show_footer,
+            footer_style=_coerce_enum(
+                merged["footer_style"], _FOOTER_STYLES, defaults.footer_style, "footer_style"
+            )
+            if "footer_style" in merged
+            else defaults.footer_style,
+            show_speed_icon=_coerce_bool(
+                merged["show_speed_icon"], defaults.show_speed_icon, "show_speed_icon"
+            )
+            if "show_speed_icon" in merged
+            else defaults.show_speed_icon,
             footer_prefix=_coerce_str(merged["footer_prefix"], defaults.footer_prefix, "footer_prefix")
             if "footer_prefix" in merged
             else defaults.footer_prefix,

@@ -1,7 +1,8 @@
-"""Hermes Agent lifecycle hooks and plugin registration for tach."""
+"""Hermes Agent lifecycle hooks, /tach command, and plugin registration."""
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -18,6 +19,8 @@ from .metrics import (
     extract_model_info,
     extract_response_text,
     extract_token_usage,
+    format_last_report,
+    format_summary_report,
 )
 
 logger = logging.getLogger(__name__)
@@ -25,8 +28,10 @@ logger = logging.getLogger(__name__)
 _DEFAULT_SESSION = "__default__"
 _MAX_INFLIGHT_STATES = 256
 _MAX_PENDING_FOOTERS = 256
+_MAX_SESSION_RECORDS = 500
 
 CORE_HOOKS = ("pre_llm_call", "post_llm_call", "transform_llm_output")
+TOOL_HOOKS = ("pre_tool_call", "post_tool_call")
 STREAM_HOOKS = ("on_stream_start", "on_stream_delta", "on_stream_end")
 
 
@@ -77,19 +82,23 @@ class TachPlugin:
         self._latest_key_by_session: dict[str, tuple[str, Optional[str]]] = {}
         # Completed metrics awaiting optional footer injection in transform_llm_output.
         self._pending_footer: OrderedDict[str, TurnMetrics] = OrderedDict()
-        # Most recent completed TurnMetrics overall (for inspection/testing).
+        # Most recent completed TurnMetrics overall (for /tach last & testing).
         self._last_metrics: Optional[TurnMetrics] = None
+        # Bounded in-memory session metrics for /tach summary.
+        self._session_records: list[dict[str, Any]] = []
 
         self.registered_hooks: list[str] = []
         self.streaming_hooks_supported: bool = False
+        self.tool_hooks_supported: bool = False
+        self.command_registered: bool = False
 
+        self._log_path = self.config.resolve_jsonl_path(self.data_dir)
         if writer is not None:
             self._writer: Optional[AsyncJsonlWriter] = writer
         else:
-            log_path = self.config.resolve_jsonl_path(self.data_dir)
             self._writer = (
-                AsyncJsonlWriter(log_path, maxsize=self.config.log_queue_maxsize)
-                if log_path is not None
+                AsyncJsonlWriter(self._log_path, maxsize=self.config.log_queue_maxsize)
+                if self._log_path is not None
                 else None
             )
 
@@ -130,14 +139,11 @@ class TachPlugin:
         if state is not None:
             return key, state
 
-        # Fallback: match latest active call for this session (e.g. when pre_llm_call
-        # lacked turn_id but on_stream_start supplied one, or vice versa).
         session = key[0]
         latest_key = self._latest_key_by_session.get(session)
         if latest_key is not None and latest_key in self._inflight:
             return latest_key, self._inflight[latest_key]
 
-        # Fallback: if session_id was omitted on a streaming hook and only one call is active.
         if session == _DEFAULT_SESSION and len(self._inflight) == 1:
             only_key = next(iter(self._inflight))
             return only_key, self._inflight[only_key]
@@ -150,8 +156,13 @@ class TachPlugin:
         while len(self._pending_footer) > _MAX_PENDING_FOOTERS:
             self._pending_footer.popitem(last=False)
 
+    def _record_session_metric_locked(self, record: dict[str, Any]) -> None:
+        self._session_records.append(record)
+        if len(self._session_records) > _MAX_SESSION_RECORDS:
+            del self._session_records[: len(self._session_records) - _MAX_SESSION_RECORDS]
+
     def on_pre_llm_call(self, **kwargs: Any) -> None:
-        """Start timing before an LLM request is dispatched."""
+        """Start timing before an LLM request/turn is dispatched."""
         if not self.config.enabled:
             return None
         now = self._clock()
@@ -169,6 +180,28 @@ class TachPlugin:
         with self._lock:
             self._put_inflight_locked(key, state)
             self._pending_footer.pop(key[0], None)
+        return None
+
+    def on_pre_tool_call(self, *args: Any, **kwargs: Any) -> None:
+        """Record tool start time so tool execution is separated from LLM TTFT."""
+        if not self.config.enabled:
+            return None
+        now = self._clock()
+        with self._lock:
+            _, state = self._find_inflight_locked(kwargs)
+            if state is not None:
+                state.begin_tool(now)
+        return None
+
+    def on_post_tool_call(self, *args: Any, **kwargs: Any) -> None:
+        """Record tool completion and reset the next LLM call's TTFT start anchor."""
+        if not self.config.enabled:
+            return None
+        now = self._clock()
+        with self._lock:
+            _, state = self._find_inflight_locked(kwargs)
+            if state is not None:
+                state.end_tool(now)
         return None
 
     def on_stream_start(self, **kwargs: Any) -> None:
@@ -191,9 +224,10 @@ class TachPlugin:
                     session_id=session_id,
                     turn_id=key[1],
                 )
+                state.begin_stream(now)
                 self._put_inflight_locked(key, state)
             else:
-                state.streaming = True
+                state.begin_stream(now)
                 state.update_metadata(
                     model=model,
                     provider=provider,
@@ -201,7 +235,6 @@ class TachPlugin:
                     session_id=key[0] if key[0] != _DEFAULT_SESSION else None,
                     turn_id=key[1],
                 )
-                # Re-index under the more specific (session_id, turn_id) key if newly known.
                 if existing_key is not None and existing_key != key and key[1] is not None:
                     self._inflight.pop(existing_key, None)
                     self._put_inflight_locked(key, state)
@@ -216,6 +249,7 @@ class TachPlugin:
             return None
         now = self._clock()
         delta_len = len(delta)
+        is_reasoning = kwargs.get("kind") == "reasoning"
         with self._lock:
             _, state = self._find_inflight_locked(kwargs)
             if state is None:
@@ -225,6 +259,8 @@ class TachPlugin:
                 state.t_first_token = now
             state.chunk_count += 1
             state.output_chars += delta_len
+            if is_reasoning:
+                state.reasoning_chars += delta_len
         return None
 
     def on_stream_end(self, **kwargs: Any) -> None:
@@ -257,7 +293,6 @@ class TachPlugin:
         with self._lock:
             found_key, state = self._find_inflight_locked(kwargs)
             if state is None:
-                # Defensive fallback if post_llm_call fires without pre_llm_call.
                 key = _turn_key(kwargs)
                 session_id = key[0] if key[0] != _DEFAULT_SESSION else None
                 state = TurnState(
@@ -285,16 +320,19 @@ class TachPlugin:
                 t_end=now,
                 usage=usage,
                 estimate_tokens_fallback=self.config.estimate_tokens_fallback,
-                fallback_text_chars=len(response_text),
+                fallback_text=response_text,
             )
             self._last_metrics = metrics
             if not state.footer_emitted:
                 self._store_pending_footer_locked(session, metrics)
             should_log = not state.logged
             state.logged = True
+            record = metrics.to_dict()
+            if should_log:
+                self._record_session_metric_locked(record)
 
         if should_log and self._writer is not None:
-            self._writer.emit(metrics.to_dict())
+            self._writer.emit(record)
         return None
 
     def on_transform_llm_output(
@@ -302,7 +340,7 @@ class TachPlugin:
         response_text: Optional[str] = None,
         **kwargs: Any,
     ) -> Optional[str]:
-        """Optionally append a compact performance footer to the assistant response."""
+        """Optionally append a styled performance footer to the assistant response."""
         if not self.config.enabled or not self.config.show_footer:
             return None
 
@@ -331,7 +369,7 @@ class TachPlugin:
                         t_end=now,
                         usage=usage,
                         estimate_tokens_fallback=self.config.estimate_tokens_fallback,
-                        fallback_text_chars=len(text),
+                        fallback_text=text,
                     )
                     state.footer_emitted = True
                     self._last_metrics = metrics
@@ -340,13 +378,67 @@ class TachPlugin:
             return None
 
         footer = metrics.format_footer(
+            style=self.config.footer_style,
+            show_speed_icon=self.config.show_speed_icon,
             include_model=self.config.include_model_in_footer,
             include_token_breakdown=self.config.include_token_breakdown,
         )
         return f"{text}{self.config.footer_prefix}{footer}"
 
+    def _read_jsonl_history(self, limit: int = 2000) -> list[dict[str, Any]]:
+        path = self._log_path or (self.data_dir / "metrics.jsonl")
+        if not path.is_file():
+            return []
+        records: list[dict[str, Any]] = []
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        parsed = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict):
+                        records.append(parsed)
+        except Exception as exc:
+            logger.warning("tach: failed to read history from %s: %s", path, exc)
+            return []
+        if len(records) > limit:
+            return records[-limit:]
+        return records
+
+    def handle_command(self, raw_args: str = "", *args: Any, **kwargs: Any) -> str:
+        """Handle the ``/tach [last | history | reset]`` slash command."""
+        sub = (raw_args or "").strip().lower().split()
+        cmd = sub[0] if sub else "summary"
+
+        if cmd == "last":
+            return format_last_report(self.last_metrics)
+
+        if cmd == "reset":
+            with self._lock:
+                self._session_records.clear()
+                self._last_metrics = None
+            return "Cleared in-memory `tach` session stats (historical JSONL log preserved)."
+
+        if cmd in ("history", "all", "log"):
+            self.flush(timeout=1.0)
+            records = self._read_jsonl_history()
+            return format_summary_report(records, title="Tach — All-Time Model Leaderboard")
+
+        with self._lock:
+            records = list(self._session_records)
+        if not records:
+            # Fall back to JSONL history if session just started.
+            history = self._read_jsonl_history()
+            if history:
+                return format_summary_report(history, title="Tach — Model Leaderboard (History)")
+        return format_summary_report(records, title="Tach — Session Performance")
+
     def bind(self, ctx: Any) -> "TachPlugin":
-        """Register tach lifecycle hooks onto a Hermes PluginContext."""
+        """Register tach lifecycle hooks and /tach command onto a Hermes PluginContext."""
         register_hook = getattr(ctx, "register_hook", None)
         if not callable(register_hook):
             raise TypeError("PluginContext must expose a callable register_hook(name, callback)")
@@ -355,6 +447,10 @@ class TachPlugin:
             "pre_llm_call": self.on_pre_llm_call,
             "post_llm_call": self.on_post_llm_call,
             "transform_llm_output": self.on_transform_llm_output,
+        }
+        tool_map = {
+            "pre_tool_call": self.on_pre_tool_call,
+            "post_tool_call": self.on_post_tool_call,
         }
         stream_map = {
             "on_stream_start": self.on_stream_start,
@@ -365,6 +461,16 @@ class TachPlugin:
         for hook_name, handler in core_map.items():
             register_hook(hook_name, handler)
             self.registered_hooks.append(hook_name)
+
+        tool_ok = 0
+        for hook_name, handler in tool_map.items():
+            try:
+                register_hook(hook_name, handler)
+                self.registered_hooks.append(hook_name)
+                tool_ok += 1
+            except (ValueError, KeyError, NotImplementedError) as exc:
+                logger.debug("tach: tool hook %r not supported by host (%s)", hook_name, exc)
+        self.tool_hooks_supported = tool_ok == len(tool_map)
 
         stream_ok = 0
         for hook_name, handler in stream_map.items():
@@ -378,8 +484,31 @@ class TachPlugin:
                     hook_name,
                     exc,
                 )
-
         self.streaming_hooks_supported = stream_ok == len(stream_map)
+
+        # Register optional /tach slash command defensively across Hermes versions.
+        for method_name in ("register_command", "register_slash_command"):
+            register_cmd = getattr(ctx, method_name, None)
+            if callable(register_cmd):
+                try:
+                    register_cmd(
+                        name="tach",
+                        handler=self.handle_command,
+                        description="Show LLM tok/s, TTFT, and model benchmark stats.",
+                        args_hint="[last | history | reset]",
+                    )
+                    self.command_registered = True
+                    break
+                except TypeError:
+                    try:
+                        register_cmd("tach", self.handle_command)
+                        self.command_registered = True
+                        break
+                    except Exception as exc:
+                        logger.debug("tach: %s failed: %s", method_name, exc)
+                except Exception as exc:
+                    logger.debug("tach: %s failed: %s", method_name, exc)
+
         return self
 
 

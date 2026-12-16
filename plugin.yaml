@@ -1,7 +1,7 @@
 name: tach
 label: Tach LLM Performance Metrics
-version: "0.1.0"
-description: "Lightweight LLM performance tachometer measuring tok/s, TTFT, total latency, and token counts per model call."
+version: "0.2.0"
+description: "Lightweight LLM performance tachometer measuring tok/s, TTFT, generation vs tool latency, and token counts per model call."
 kind: standalone
 author: branttorious
 license: MIT
@@ -10,6 +10,8 @@ requires_env: []
 
 provides_hooks:
   - pre_llm_call
+  - pre_tool_call
+  - post_tool_call
   - on_stream_start
   - on_stream_delta
   - on_stream_end
@@ -20,6 +22,8 @@ capabilities:
   provides_tools: []
   provides_hooks:
     - pre_llm_call
+    - pre_tool_call
+    - post_tool_call
     - on_stream_start
     - on_stream_delta
     - on_stream_end
@@ -37,19 +41,32 @@ config_schema:
     type: boolean
     default: true
     label: "Show Response Footer"
-    description: "Append a compact performance summary footer to each assistant response."
+    description: "Append a performance telemetry footer to each assistant response."
+
+  - name: footer_style
+    type: enum
+    options: ["rich", "compact", "minimal"]
+    default: "rich"
+    label: "Footer Style"
+    description: "Visual style of the response footer: rich (styled pills + speed badge), compact (pipe-separated), or minimal."
+
+  - name: show_speed_icon
+    type: boolean
+    default: true
+    label: "Show Speed Tier Badge"
+    description: "Display a speed-tier indicator icon next to tok/s in rich and minimal footers."
 
   - name: footer_prefix
     type: string
-    default: "\n\n---\n"
+    default: "\n\n"
     label: "Footer Prefix"
-    description: "Separator inserted before the compact metrics summary footer."
+    description: "Separator inserted before the metrics footer."
 
   - name: include_model_in_footer
     type: boolean
-    default: false
+    default: true
     label: "Include Model in Footer"
-    description: "Include the active model (and provider when available) in the compact footer."
+    description: "Include the active model (and provider when available) in the footer."
 
   - name: include_token_breakdown
     type: boolean
@@ -59,13 +76,13 @@ config_schema:
 
   - name: estimate_tokens_fallback
     type: boolean
-    default: false
+    default: true
     label: "Estimate Missing Tokens"
-    description: "When a provider omits token counts, estimate completion tokens (~4 chars/tok, marked with ~)."
+    description: "When a provider omits token counts (common on local endpoints), estimate output tokens (marked with ~) so tok/s still registers."
 
   - name: jsonl_log_enabled
     type: boolean
-    default: false
+    default: true
     label: "Enable JSONL Metrics Log"
     description: "Write one JSON record per LLM call to an append-only JSONL file outside the plugin directory."
 

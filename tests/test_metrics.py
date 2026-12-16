@@ -1,4 +1,4 @@
-"""Unit tests for timing math, token extraction, and compact formatting."""
+"""Unit tests for timing math, token extraction, BPE estimation, footers, and /tach reports."""
 
 from __future__ import annotations
 
@@ -10,13 +10,15 @@ from tach.metrics import (
     TokenUsage,
     TurnState,
     compute_turn_metrics,
+    estimate_token_count,
     extract_model_info,
     extract_token_usage,
+    format_last_report,
+    format_summary_report,
 )
 
 
 def test_streaming_metrics_exclude_ttft_from_throughput() -> None:
-    # Start at t=10.0, first token at 10.180 (TTFT=180ms), end at 17.470 (gen=7.29s, total=7.47s)
     state = TurnState(
         t_start=10.0,
         t_first_token=10.18,
@@ -36,13 +38,38 @@ def test_streaming_metrics_exclude_ttft_from_throughput() -> None:
     assert metrics.ttft_ms == pytest.approx(180.0, rel=1e-6)
     assert metrics.generation_ms == pytest.approx(7290.0, rel=1e-6)
     assert metrics.total_latency_ms == pytest.approx(7470.0, rel=1e-6)
-    # 312 / 7.29 = 42.79835... -> 42.8 tok/s (strictly excluding 180ms TTFT)
     assert metrics.tokens_per_second == pytest.approx(312 / 7.29, rel=1e-6)
-    assert metrics.format_footer() == "42.8 tok/s | TTFT 180ms | 312 tok | 7.5s"
+    assert metrics.chars_per_second == pytest.approx(1248 / 7.29, rel=1e-6)
+    assert metrics.format_footer(style="compact") == "42.8 tok/s | TTFT 180ms | 312 tok | 7.5s"
+    assert (
+        metrics.format_footer(style="rich", include_model=True)
+        == "> 🚀 **`42.8 tok/s`** · `TTFT 180ms` · `312 tok` · `7.5s` · *`anthropic/claude-sonnet-4`*"
+    )
+    assert metrics.format_footer(style="minimal") == "🚀 42.8 tok/s · 180ms · 312 tok"
+
+
+def test_rich_footer_omits_generic_custom_provider_prefix() -> None:
+    state = TurnState(
+        t_start=0.0,
+        t_first_token=0.15,
+        t_stream_end=1.15,
+        streaming=True,
+        output_chars=320,
+        model="deepseek-flash",
+        provider="custom",
+    )
+    metrics = compute_turn_metrics(
+        state,
+        t_end=1.15,
+        usage=TokenUsage(completion_tokens=80),
+    )
+    assert (
+        metrics.format_footer(style="rich", include_model=True)
+        == "> ⚡ **`80.0 tok/s`** · `TTFT 150ms` · `80 tok` · `1.1s` · *`deepseek-flash`*"
+    )
 
 
 def test_streaming_single_chunk_avoids_zero_division() -> None:
-    # Single chunk arrives right as stream finishes: t_first_token == t_stream_end
     state = TurnState(
         t_start=1.0,
         t_first_token=1.5,
@@ -57,9 +84,8 @@ def test_streaming_single_chunk_avoids_zero_division() -> None:
 
     assert metrics.ttft_ms == pytest.approx(500.0)
     assert metrics.generation_ms == pytest.approx(0.0)
-    # Falls back to total duration (5 / 0.5 = 10.0 tok/s) rather than ZeroDivisionError
     assert metrics.tokens_per_second == pytest.approx(10.0)
-    assert metrics.format_footer() == "10.0 tok/s | TTFT 500ms | 5 tok | 500ms"
+    assert metrics.format_footer(style="compact") == "10.0 tok/s | TTFT 500ms | 5 tok | 500ms"
 
 
 def test_non_streaming_fallback_omits_ttft() -> None:
@@ -78,10 +104,10 @@ def test_non_streaming_fallback_omits_ttft() -> None:
     assert metrics.total_latency_ms == pytest.approx(3000.0)
     assert metrics.generation_ms == pytest.approx(3000.0)
     assert metrics.tokens_per_second == pytest.approx(50.0)
-    assert metrics.format_footer() == "50.0 tok/s | 150 tok | 3.0s"
+    assert metrics.format_footer(style="compact") == "50.0 tok/s | 150 tok | 3.0s"
 
 
-def test_missing_token_counts_default_fallback() -> None:
+def test_missing_token_counts_when_estimation_disabled() -> None:
     state = TurnState(
         t_start=0.0,
         t_first_token=0.2,
@@ -91,24 +117,32 @@ def test_missing_token_counts_default_fallback() -> None:
         output_chars=400,
     )
 
-    metrics = compute_turn_metrics(state, t_end=2.2, usage=TokenUsage())
+    metrics = compute_turn_metrics(
+        state,
+        t_end=2.2,
+        usage=TokenUsage(),
+        estimate_tokens_fallback=False,
+    )
 
     assert metrics.prompt_tokens is None
     assert metrics.completion_tokens is None
     assert metrics.total_tokens is None
     assert metrics.tokens_per_second is None
     assert metrics.tokens_estimated is False
-    assert metrics.format_footer() == "TTFT 200ms | tok n/a | 2.2s"
+    assert metrics.format_footer(style="compact") == "TTFT 200ms | tok n/a | 2.2s"
 
 
-def test_missing_token_counts_optional_estimation() -> None:
+def test_missing_token_counts_default_auto_estimation_computes_tps() -> None:
+    sample_text = "This is a local Spark model response without provider usage metadata." * 5
     state = TurnState(
         t_start=0.0,
         t_first_token=0.2,
         t_stream_end=2.2,
         streaming=True,
         chunk_count=12,
-        output_chars=400,  # ~100 estimated completion tokens over 2.0s gen -> ~50.0 tok/s
+        output_chars=len(sample_text),
+        model="deepseek-flash",
+        provider="custom",
     )
 
     metrics = compute_turn_metrics(
@@ -116,12 +150,20 @@ def test_missing_token_counts_optional_estimation() -> None:
         t_end=2.2,
         usage=TokenUsage(),
         estimate_tokens_fallback=True,
+        fallback_text=sample_text,
     )
 
-    assert metrics.completion_tokens == 100
     assert metrics.tokens_estimated is True
-    assert metrics.tokens_per_second == pytest.approx(50.0)
-    assert metrics.format_footer() == "~50.0 tok/s | TTFT 200ms | ~100 tok | 2.2s"
+    assert metrics.completion_tokens is not None and metrics.completion_tokens > 40
+    assert metrics.tokens_per_second == pytest.approx(metrics.completion_tokens / 2.0)
+    rich = metrics.format_footer(style="rich", include_model=True)
+    assert "~" in rich and "tok/s" in rich and "deepseek-flash" in rich
+
+
+def test_estimate_token_count_handles_text_and_char_fallback() -> None:
+    assert estimate_token_count("Hello world, this is a test!") >= 6
+    assert estimate_token_count("", char_count=400) == 100
+    assert estimate_token_count("", char_count=0) == 0
 
 
 def test_footer_with_model_and_token_breakdown() -> None:
@@ -136,7 +178,11 @@ def test_footer_with_model_and_token_breakdown() -> None:
     usage = TokenUsage(prompt_tokens=500, completion_tokens=100, total_tokens=600)
 
     metrics = compute_turn_metrics(state, t_end=1.1, usage=usage)
-    footer = metrics.format_footer(include_model=True, include_token_breakdown=True)
+    footer = metrics.format_footer(
+        style="compact",
+        include_model=True,
+        include_token_breakdown=True,
+    )
 
     assert footer == "vllm/llama-3.3-70b | 100.0 tok/s | TTFT 100ms | 500 in / 100 out (600 tok) | 1.1s"
 
@@ -144,17 +190,14 @@ def test_footer_with_model_and_token_breakdown() -> None:
 @pytest.mark.parametrize(
     ("payload", "expected"),
     [
-        # OpenAI dict
         (
             {"usage": {"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75}},
             (50, 25, 75),
         ),
-        # Anthropic dict (auto-computes total)
         (
             {"usage": {"input_tokens": 120, "output_tokens": 80}},
             (120, 80, 200),
         ),
-        # Gemini response object
         (
             {
                 "response": SimpleNamespace(
@@ -167,12 +210,10 @@ def test_footer_with_model_and_token_breakdown() -> None:
             },
             (30, 45, 75),
         ),
-        # Partial counts: derive completion from total - prompt
         (
             {"usage": {"prompt_tokens": 40, "total_tokens": 100}},
             (40, 60, 100),
         ),
-        # Negative / malformed values ignored cleanly
         (
             {"usage": {"prompt_tokens": -5, "completion_tokens": "bad", "total_tokens": True}},
             (None, None, None),
@@ -196,3 +237,24 @@ def test_extract_model_info_from_kwargs_and_response() -> None:
     assert model == "nousresearch/hermes-3-llama-3.1-70b"
     assert provider == "openrouter"
     assert endpoint == "https://openrouter.ai/api/v1"
+
+
+def test_summary_and_last_reports_render_markdown() -> None:
+    state = TurnState(
+        t_start=0.0,
+        t_first_token=0.2,
+        t_stream_end=2.2,
+        streaming=True,
+        output_chars=400,
+        model="deepseek-flash",
+        provider="custom",
+    )
+    metrics = compute_turn_metrics(state, t_end=2.2, usage=TokenUsage(completion_tokens=120))
+    last_md = format_last_report(metrics)
+    assert "deepseek-flash" in last_md
+    assert "60.0 tok/s" in last_md
+    assert "200ms" in last_md
+
+    table_md = format_summary_report([metrics.to_dict()])
+    assert "| `deepseek-flash` | 1 |" in table_md
+    assert "60.0" in table_md
