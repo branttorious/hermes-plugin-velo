@@ -1,0 +1,82 @@
+name: tach
+label: Tach LLM Performance Metrics
+version: "0.1.0"
+description: "Lightweight LLM performance tachometer measuring tok/s, TTFT, total latency, and token counts per model call."
+kind: standalone
+author: branttorious
+license: MIT
+homepage: "https://github.com/branttorious/hermes-plugin-velo"
+requires_env: []
+
+provides_hooks:
+  - pre_llm_call
+  - on_stream_start
+  - on_stream_delta
+  - on_stream_end
+  - post_llm_call
+  - transform_llm_output
+
+capabilities:
+  provides_tools: []
+  provides_hooks:
+    - pre_llm_call
+    - on_stream_start
+    - on_stream_delta
+    - on_stream_end
+    - post_llm_call
+    - transform_llm_output
+
+config_schema:
+  - name: enabled
+    type: boolean
+    default: true
+    label: "Enable Tach"
+    description: "Master toggle for collecting and reporting LLM performance metrics."
+
+  - name: show_footer
+    type: boolean
+    default: true
+    label: "Show Response Footer"
+    description: "Append a compact performance summary footer to each assistant response."
+
+  - name: footer_prefix
+    type: string
+    default: "\n\n---\n"
+    label: "Footer Prefix"
+    description: "Separator inserted before the compact metrics summary footer."
+
+  - name: include_model_in_footer
+    type: boolean
+    default: false
+    label: "Include Model in Footer"
+    description: "Include the active model (and provider when available) in the compact footer."
+
+  - name: include_token_breakdown
+    type: boolean
+    default: false
+    label: "Include Token Breakdown"
+    description: "Display prompt and completion token counts alongside total tokens in the footer."
+
+  - name: estimate_tokens_fallback
+    type: boolean
+    default: false
+    label: "Estimate Missing Tokens"
+    description: "When a provider omits token counts, estimate completion tokens (~4 chars/tok, marked with ~)."
+
+  - name: jsonl_log_enabled
+    type: boolean
+    default: false
+    label: "Enable JSONL Metrics Log"
+    description: "Write one JSON record per LLM call to an append-only JSONL file outside the plugin directory."
+
+  - name: jsonl_log_path
+    type: string
+    default: ""
+    label: "JSONL Log Path"
+    description: "Custom JSONL log path. Leave blank to use <HERMES_HOME>/plugin-data/tach/metrics.jsonl."
+
+  - name: log_queue_maxsize
+    type: number
+    default: 1024
+    label: "Log Queue Capacity"
+    description: "Maximum buffered records in the non-blocking background JSONL writer queue."
