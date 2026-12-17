@@ -5,6 +5,11 @@ All notable changes to `tach` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-17
+
+### Fixed
+- Removed `pyproject.toml` (moving pytest config to `pytest.ini`) so `hermes pm` / `uv lock` does not treat `tach` as a buildable workspace member and collide (`Two workspace members are both named hermes-plugin-tach`) when enabled across multiple Hermes agents/profiles.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

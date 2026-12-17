@@ -1,6 +1,6 @@
 name: tach
 label: Tach LLM Performance Metrics
-version: "0.2.0"
+version: "0.2.1"
 description: "Lightweight LLM performance tachometer measuring tok/s, TTFT, generation vs tool latency, and token counts per model call."
 kind: standalone
 author: branttorious

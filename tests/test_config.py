@@ -17,13 +17,15 @@ from tach.config import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_plugin_yaml_and_pyproject_versions_match_code() -> None:
+def test_plugin_yaml_and_code_versions_match_without_buildable_pyproject() -> None:
     manifest = yaml.safe_load((REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
     assert manifest["name"] == "tach"
     assert manifest["version"] == PLUGIN_VERSION
 
-    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert f'version = "{PLUGIN_VERSION}"' in pyproject_text
+    # Keep tach as a zero-dependency directory plugin without pyproject.toml so
+    # Hermes pm never registers duplicate buildable uv workspace members across
+    # multiple agents/profiles.
+    assert not (REPO_ROOT / "pyproject.toml").exists()
 
     # Every schema entry in plugin.yaml must match a TachConfig default
     defaults = TachConfig()

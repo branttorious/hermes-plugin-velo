@@ -11,7 +11,7 @@ from typing import Any, Mapping, Optional
 logger = logging.getLogger(__name__)
 
 PLUGIN_NAME = "tach"
-PLUGIN_VERSION = "0.2.0"
+PLUGIN_VERSION = "0.2.1"
 
 _ENV_PREFIX = "HERMES_TACH_"
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})

@@ -62,12 +62,6 @@ git clone https://github.com/branttorious/hermes-plugin-velo.git "$HOME\.hermes\
 hermes plugins enable tach
 ```
 
-### Option 3: Editable / Package Install (Development)
-
-```bash
-pip install -e ".[dev]"
-```
-
 ## Configuration
 
 `tach` declares its full `config_schema` in `plugin.yaml`, so settings render automatically in Hermes Desktop (*Settings → Plugins*) and can be configured under `plugins.entries.tach.settings` in `~/.hermes/config.yaml`:
@@ -134,9 +128,9 @@ Because user configuration (`~/.hermes/config.yaml`) and logs (`~/.hermes/plugin
 ## Development & Testing
 
 ```bash
-# With pytest installed:
+# With pytest and PyYAML installed:
 pytest -v
 
 # Or zero-setup via uv:
-uv run --extra dev pytest -v
+uv run --with pytest --with pyyaml pytest -v
 ```
