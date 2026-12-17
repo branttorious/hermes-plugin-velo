@@ -15,6 +15,32 @@ from .config import PLUGIN_VERSION
 _CHARS_PER_ESTIMATED_TOKEN = 4.0
 _BPE_APPROX_RE = re.compile(r"[A-Za-z]+|[0-9]+|[^\sA-Za-z0-9]|\n")
 _GENERIC_PROVIDERS = frozenset({"custom", "default", "unknown", "generic"})
+_MAX_STREAM_TEXT_BYTES = 524_288  # 512 KiB cap for in-memory BPE estimation buffer
+# Buffered burst-flush threshold: physically implausible streaming rate over <150ms.
+_BURST_FLUSH_MAX_GEN_S = 0.15
+_BURST_FLUSH_MIN_TOKENS = 50
+_BURST_FLUSH_MAX_TPS = 2500.0
+# Detects a trailing velo footer (rich, compact, or minimal) to keep transform idempotent.
+_TRAILING_FOOTER_RE = re.compile(
+    r"(?:^|\n)(?:>\s*)?(?:[⚡🚀🟢🟡🐢⏱️]\s*)?(?:\*\*`)?~?\d+(?:\.\d+)?\s+tok/s(?:`\*\*)?"
+    r"(?:\s*[·|]\s*`?(?:TTFT\s+\d+ms|\d+ms|~?\d+\s+tok|tok\s+n/a).*$)",
+    re.MULTILINE,
+)
+_TRAILING_NA_FOOTER_RE = re.compile(
+    r"(?:^|\n)(?:>\s*)?(?:⏱️\s*\*\*`velo`\*\*\s*·\s*)?(?:`?TTFT\s+\d+ms`?\s*[·|]\s*)?`?tok\s+n/a`?\s*[·|]\s*`?\d",
+    re.MULTILINE,
+)
+
+
+def has_velo_footer(text: str) -> bool:
+    """Return True if ``text`` already ends with a rendered velo telemetry footer."""
+    if not text:
+        return False
+    tail = text.rstrip()[-320:]
+    last_line = tail.rsplit("\n", 1)[-1].strip()
+    if not last_line:
+        return False
+    return bool(_TRAILING_FOOTER_RE.search(last_line) or _TRAILING_NA_FOOTER_RE.search(last_line))
 
 _TIKTOKEN_ENC: Any = None
 _TIKTOKEN_CHECKED: bool = False
@@ -255,6 +281,7 @@ class TurnState:
     t_stream_start: Optional[float] = None
     t_first_token: Optional[float] = None
     t_stream_end: Optional[float] = None
+    last_activity: Optional[float] = None
     streaming: bool = False
     stream_count: int = 0
     chunk_count: int = 0
@@ -263,6 +290,8 @@ class TurnState:
     tool_calls: int = 0
     tool_time_s: float = 0.0
     _tool_starts: list[float] = field(default_factory=list)
+    _stream_chunks: list[str] = field(default_factory=list)
+    _stream_chunks_len: int = 0
     model: Optional[str] = None
     provider: Optional[str] = None
     endpoint: Optional[str] = None
@@ -275,34 +304,67 @@ class TurnState:
     def __post_init__(self) -> None:
         if self.t_call_start is None:
             self.t_call_start = self.t_start
+        if self.last_activity is None:
+            self.last_activity = self.t_start
 
-    def begin_stream(self, now: float) -> None:
-        """Start (or restart) tracking the active streamed LLM response."""
-        if self.stream_count > 0 and self.t_stream_end is not None:
-            self.t_call_start = max(self.t_call_start or self.t_start, self.t_stream_end)
-            self.t_first_token = None
-            self.t_stream_end = None
-            self.chunk_count = 0
-            self.output_chars = 0
-            self.reasoning_chars = 0
+    def touch(self, now: float) -> None:
+        self.last_activity = now
+
+    def append_delta(self, delta: str, now: float, *, is_reasoning: bool = False) -> None:
         self.streaming = True
-        self.stream_count += 1
-        self.t_stream_start = now
+        self.last_activity = now
+        if self.t_first_token is None:
+            self.t_first_token = now
+        delta_len = len(delta)
+        self.chunk_count += 1
+        self.output_chars += delta_len
+        if is_reasoning:
+            self.reasoning_chars += delta_len
+        if self._stream_chunks_len < _MAX_STREAM_TEXT_BYTES:
+            remaining = _MAX_STREAM_TEXT_BYTES - self._stream_chunks_len
+            snippet = delta if delta_len <= remaining else delta[:remaining]
+            self._stream_chunks.append(snippet)
+            self._stream_chunks_len += len(snippet)
 
-    def begin_tool(self, now: float) -> None:
-        self.tool_calls += 1
-        self._tool_starts.append(now)
+    def streamed_text(self) -> str:
+        if not self._stream_chunks:
+            return ""
+        return "".join(self._stream_chunks)
 
-    def end_tool(self, now: float) -> None:
-        if self._tool_starts:
-            started = self._tool_starts.pop()
-            self.tool_time_s += max(0.0, now - started)
-        self.t_call_start = now
+    def _reset_stream_buffers(self) -> None:
         self.t_first_token = None
         self.t_stream_end = None
         self.chunk_count = 0
         self.output_chars = 0
         self.reasoning_chars = 0
+        self._stream_chunks.clear()
+        self._stream_chunks_len = 0
+
+    def begin_stream(self, now: float) -> None:
+        """Start (or restart) tracking the active streamed LLM response."""
+        self.last_activity = now
+        # Any unclosed pre_tool_call timers must have finished before the model resumes streaming.
+        if self._tool_starts:
+            self._tool_starts.clear()
+        if self.stream_count > 0 and self.t_stream_end is not None:
+            self.t_call_start = max(self.t_call_start or self.t_start, self.t_stream_end)
+            self._reset_stream_buffers()
+        self.streaming = True
+        self.stream_count += 1
+        self.t_stream_start = now
+
+    def begin_tool(self, now: float) -> None:
+        self.last_activity = now
+        self.tool_calls += 1
+        self._tool_starts.append(now)
+
+    def end_tool(self, now: float) -> None:
+        self.last_activity = now
+        if self._tool_starts:
+            started = self._tool_starts.pop()
+            self.tool_time_s += max(0.0, now - started)
+        self.t_call_start = now
+        self._reset_stream_buffers()
 
     def update_metadata(
         self,
@@ -342,7 +404,16 @@ def _speed_icon(tokens_per_second: Optional[float]) -> str:
 def _format_duration(duration_ms: float) -> str:
     if duration_ms < 1000.0:
         return f"{duration_ms:.0f}ms"
-    return f"{duration_ms / 1000.0:.1f}s"
+    seconds = duration_ms / 1000.0
+    if seconds < 60.0:
+        return f"{seconds:.1f}s"
+    total_sec = int(round(seconds))
+    if total_sec < 3600:
+        mins, secs = divmod(total_sec, 60)
+        return f"{mins}m {secs}s" if secs else f"{mins}m"
+    hours, rem = divmod(total_sec, 3600)
+    mins = rem // 60
+    return f"{hours}h {mins}m" if mins else f"{hours}h"
 
 
 def _format_model_label(model: Optional[str], provider: Optional[str]) -> Optional[str]:
@@ -379,6 +450,7 @@ class TurnMetrics:
     chars_per_second: Optional[float] = None
     tool_calls: int = 0
     tool_time_ms: float = 0.0
+    buffered_stream: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize metrics to a JSONL-friendly dictionary."""
@@ -391,6 +463,7 @@ class TurnMetrics:
             "provider": self.provider,
             "endpoint": self.endpoint,
             "streaming": self.streaming,
+            "buffered_stream": self.buffered_stream,
             "ttft_ms": round(self.ttft_ms, 2) if self.ttft_ms is not None else None,
             "generation_ms": (
                 round(self.generation_ms, 2) if self.generation_ms is not None else None
@@ -578,14 +651,42 @@ def compute_turn_metrics(
     total_tokens = final_usage.total_tokens
     tokens_estimated = final_usage.estimated
 
-    text_len = max(len(fallback_text), fallback_text_chars)
-    output_chars = max(state.output_chars, text_len)
+    # Prefer exact text captured during the active stream so a multi-segment response_text
+    # passed to transform_llm_output never inflates throughput of a short tail stream.
+    streamed_text = state.streamed_text()
+    if state.streaming and state.output_chars > 0:
+        output_chars = state.output_chars
+        estimation_text = streamed_text or (
+            fallback_text if len(fallback_text) <= state.output_chars * 1.5 else ""
+        )
+    else:
+        text_len = max(len(fallback_text), fallback_text_chars)
+        output_chars = max(state.output_chars, text_len)
+        estimation_text = fallback_text or streamed_text
 
     if completion_tokens is None and estimate_tokens_fallback and output_chars > 0:
-        completion_tokens = estimate_token_count(fallback_text, char_count=output_chars)
+        completion_tokens = estimate_token_count(estimation_text, char_count=output_chars)
         tokens_estimated = True
         if total_tokens is None and prompt_tokens is not None:
             total_tokens = prompt_tokens + completion_tokens
+
+    # Detect buffered burst-flush streams (e.g. DirectSDK/proxy buffering a full 1000-token
+    # reply and flushing all chunks in 30-50ms) so tok/s doesn't spike to 20,000+ tok/s.
+    buffered_stream = False
+    if (
+        state.streaming
+        and generation_s is not None
+        and generation_s > 0.0
+        and generation_s < _BURST_FLUSH_MAX_GEN_S
+        and completion_tokens is not None
+        and completion_tokens >= _BURST_FLUSH_MIN_TOKENS
+        and (completion_tokens / generation_s) > _BURST_FLUSH_MAX_TPS
+        and call_s > generation_s
+    ):
+        buffered_stream = True
+        ttft_ms = None
+        generation_s = call_s
+        generation_ms = call_latency_ms
 
     rate_s: Optional[float] = None
     if state.streaming and generation_s is not None:
@@ -629,6 +730,7 @@ def compute_turn_metrics(
         chars_per_second=chars_per_second,
         tool_calls=state.tool_calls,
         tool_time_ms=state.tool_time_s * 1000.0,
+        buffered_stream=buffered_stream,
     )
 
 

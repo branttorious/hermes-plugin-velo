@@ -10,6 +10,7 @@ from .metrics import (
     estimate_token_count,
     format_last_report,
     format_summary_report,
+    has_velo_footer,
 )
 from .plugin import VeloPlugin, register
 
@@ -29,6 +30,7 @@ __all__ = [
     "estimate_token_count",
     "format_last_report",
     "format_summary_report",
+    "has_velo_footer",
     "load_config",
     "register",
 ]

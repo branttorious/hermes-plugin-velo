@@ -5,6 +5,14 @@ All notable changes to `velo` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-17
+
+### Fixed
+- **Zombie turns / runaway `gen` & `turn` timers:** Added per-turn inactivity TTL eviction, froze `t_stream_end` when `transform_llm_output` fires before `post_llm_call`, prevented anonymous fallback from hijacking completed turns, and started fresh `TurnState`s when `on_stream_start` fires after a turn has already emitted its footer (fixes stuck tool counts and multi-hour/multi-day `gen` timers on DirectSDK/persistent backends).
+- **Duplicate / stacked footers on long outputs:** Made `on_transform_llm_output` idempotent via trailing-footer detection and per-`(session_id, turn_id)` deduplication.
+- **Buffered burst-flush spikes (`20,000+ tok/s` over `30–50ms`):** Captured bounded streamed delta text for accurate per-stream BPE estimation and added burst-flush detection that falls back to realistic end-to-end call throughput when a backend buffers and flushes a large response all at once.
+- **Long duration readability:** Formatted durations ≥60s as `Xm Ys` and ≥1h as `Xh Ym` (e.g. `5m 15s`, `1h 2m`).
+
 ## [0.3.0] - 2026-12-17
 
 ### Changed

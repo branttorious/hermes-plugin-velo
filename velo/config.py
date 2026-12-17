@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 PLUGIN_NAME = "velo"
 _LEGACY_PLUGIN_NAME = "tach"
-PLUGIN_VERSION = "0.3.0"
+PLUGIN_VERSION = "0.3.1"
 
 _ENV_PREFIX = "HERMES_VELO_"
 _LEGACY_ENV_PREFIX = "HERMES_TACH_"

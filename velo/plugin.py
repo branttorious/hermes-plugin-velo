@@ -21,6 +21,7 @@ from .metrics import (
     extract_token_usage,
     format_last_report,
     format_summary_report,
+    has_velo_footer,
 )
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,9 @@ _DEFAULT_SESSION = "__default__"
 _MAX_INFLIGHT_STATES = 256
 _MAX_PENDING_FOOTERS = 256
 _MAX_SESSION_RECORDS = 500
+_MAX_EMITTED_TURNS = 512
+_STALE_ACTIVE_TTL_S = 600.0   # 10 min of zero hook activity -> abandoned turn
+_STALE_EMITTED_TTL_S = 60.0   # 60s after footer emitted -> drop if post_llm_call never arrives
 
 CORE_HOOKS = ("pre_llm_call", "post_llm_call", "transform_llm_output")
 TOOL_HOOKS = ("pre_tool_call", "post_tool_call")
@@ -79,6 +83,7 @@ class VeloPlugin:
         self._inflight: OrderedDict[tuple[str, Optional[str]], TurnState] = OrderedDict()
         self._latest_key_by_session: dict[str, tuple[str, Optional[str]]] = {}
         self._pending_footer: OrderedDict[str, TurnMetrics] = OrderedDict()
+        self._emitted_turn_keys: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._last_metrics: Optional[TurnMetrics] = None
         self._session_records: list[dict[str, Any]] = []
 
@@ -115,6 +120,35 @@ class VeloPlugin:
         if self._writer is not None:
             self._writer.close(timeout=timeout)
 
+    def _remove_inflight_locked(self, key: tuple[str, Optional[str]]) -> None:
+        self._inflight.pop(key, None)
+        if self._latest_key_by_session.get(key[0]) == key:
+            self._latest_key_by_session.pop(key[0], None)
+
+    def _prune_stale_locked(self, now: float) -> None:
+        stale_keys: list[tuple[str, Optional[str]]] = []
+        for key, state in self._inflight.items():
+            idle = now - (state.last_activity if state.last_activity is not None else state.t_start)
+            ttl = _STALE_EMITTED_TTL_S if state.footer_emitted else _STALE_ACTIVE_TTL_S
+            if idle > ttl:
+                stale_keys.append(key)
+        for key in stale_keys:
+            self._remove_inflight_locked(key)
+
+    def _mark_turn_emitted_locked(self, session: str, turn_id: Optional[str], now: float) -> None:
+        if not turn_id:
+            return
+        tk = (session, turn_id)
+        self._emitted_turn_keys[tk] = now
+        self._emitted_turn_keys.move_to_end(tk)
+        while len(self._emitted_turn_keys) > _MAX_EMITTED_TURNS:
+            self._emitted_turn_keys.popitem(last=False)
+
+    def _is_turn_emitted_locked(self, session: str, turn_id: Optional[str]) -> bool:
+        if not turn_id:
+            return False
+        return (session, turn_id) in self._emitted_turn_keys
+
     def _put_inflight_locked(
         self, key: tuple[str, Optional[str]], state: TurnState
     ) -> None:
@@ -127,21 +161,29 @@ class VeloPlugin:
                 self._latest_key_by_session.pop(evicted_key[0], None)
 
     def _find_inflight_locked(
-        self, payload: Mapping[str, Any]
+        self,
+        payload: Mapping[str, Any],
+        *,
+        allow_emitted: bool = True,
     ) -> tuple[Optional[tuple[str, Optional[str]]], Optional[TurnState]]:
         key = _turn_key(payload)
         state = self._inflight.get(key)
-        if state is not None:
+        if state is not None and (allow_emitted or not state.footer_emitted):
             return key, state
 
         session = key[0]
         latest_key = self._latest_key_by_session.get(session)
         if latest_key is not None and latest_key in self._inflight:
-            return latest_key, self._inflight[latest_key]
+            candidate = self._inflight[latest_key]
+            if allow_emitted or not candidate.footer_emitted:
+                return latest_key, candidate
 
         if session == _DEFAULT_SESSION and len(self._inflight) == 1:
             only_key = next(iter(self._inflight))
-            return only_key, self._inflight[only_key]
+            candidate = self._inflight[only_key]
+            # Never hijack an already-completed turn via anonymous single-entry fallback.
+            if not candidate.footer_emitted:
+                return only_key, candidate
 
         return None, None
 
@@ -173,6 +215,7 @@ class VeloPlugin:
             turn_id=key[1],
         )
         with self._lock:
+            self._prune_stale_locked(now)
             self._put_inflight_locked(key, state)
             self._pending_footer.pop(key[0], None)
         return None
@@ -183,7 +226,8 @@ class VeloPlugin:
             return None
         now = self._clock()
         with self._lock:
-            _, state = self._find_inflight_locked(kwargs)
+            self._prune_stale_locked(now)
+            _, state = self._find_inflight_locked(kwargs, allow_emitted=False)
             if state is not None:
                 state.begin_tool(now)
         return None
@@ -194,33 +238,46 @@ class VeloPlugin:
             return None
         now = self._clock()
         with self._lock:
-            _, state = self._find_inflight_locked(kwargs)
+            self._prune_stale_locked(now)
+            _, state = self._find_inflight_locked(kwargs, allow_emitted=False)
             if state is not None:
                 state.end_tool(now)
         return None
 
     def on_stream_start(self, **kwargs: Any) -> None:
-        """Mark the active LLM call as streaming (or begin timing if pre_llm_call was skipped)."""
+        """Mark the active LLM call as streaming (or start a clean turn if prior turn emitted)."""
         if not self.config.enabled:
             return None
         now = self._clock()
         key = _turn_key(kwargs)
         model, provider, endpoint = extract_model_info(kwargs)
         with self._lock:
-            existing_key, state = self._find_inflight_locked(kwargs)
+            self._prune_stale_locked(now)
+            existing_key, state = self._find_inflight_locked(kwargs, allow_emitted=False)
             if state is None:
+                # Start a clean turn (prevents stale tool counts / timestamps from carrying over
+                # when an SDK backend emits multiple turns without firing pre_llm_call again).
                 session_id = key[0] if key[0] != _DEFAULT_SESSION else None
+                prev_model, prev_provider, prev_endpoint = model, provider, endpoint
+                prev_key, prev_state = self._find_inflight_locked(kwargs, allow_emitted=True)
+                if prev_state is not None:
+                    prev_model = prev_model or prev_state.model
+                    prev_provider = prev_provider or prev_state.provider
+                    prev_endpoint = prev_endpoint or prev_state.endpoint
+                    if prev_key is not None:
+                        self._remove_inflight_locked(prev_key)
                 state = TurnState(
                     t_start=now,
                     streaming=True,
-                    model=model,
-                    provider=provider,
-                    endpoint=endpoint,
+                    model=prev_model,
+                    provider=prev_provider,
+                    endpoint=prev_endpoint,
                     session_id=session_id,
                     turn_id=key[1],
                 )
                 state.begin_stream(now)
                 self._put_inflight_locked(key, state)
+                self._pending_footer.pop(key[0], None)
             else:
                 state.begin_stream(now)
                 state.update_metadata(
@@ -243,19 +300,12 @@ class VeloPlugin:
         if not delta:
             return None
         now = self._clock()
-        delta_len = len(delta)
         is_reasoning = kwargs.get("kind") == "reasoning"
         with self._lock:
-            _, state = self._find_inflight_locked(kwargs)
+            _, state = self._find_inflight_locked(kwargs, allow_emitted=False)
             if state is None:
                 return None
-            state.streaming = True
-            if state.t_first_token is None:
-                state.t_first_token = now
-            state.chunk_count += 1
-            state.output_chars += delta_len
-            if is_reasoning:
-                state.reasoning_chars += delta_len
+            state.append_delta(delta, now, is_reasoning=is_reasoning)
         return None
 
     def on_stream_end(self, **kwargs: Any) -> None:
@@ -266,11 +316,12 @@ class VeloPlugin:
         model, provider, endpoint = extract_model_info(kwargs)
         usage = extract_token_usage(kwargs)
         with self._lock:
-            _, state = self._find_inflight_locked(kwargs)
+            _, state = self._find_inflight_locked(kwargs, allow_emitted=False)
             if state is None:
                 return None
             state.streaming = True
             state.t_stream_end = now
+            state.touch(now)
             state.update_metadata(model=model, provider=provider, endpoint=endpoint)
             if not usage.is_empty():
                 state.usage = state.usage.merged_with(usage)
@@ -286,7 +337,8 @@ class VeloPlugin:
         response_text = extract_response_text(kwargs)
 
         with self._lock:
-            found_key, state = self._find_inflight_locked(kwargs)
+            self._prune_stale_locked(now)
+            found_key, state = self._find_inflight_locked(kwargs, allow_emitted=True)
             if state is None:
                 key = _turn_key(kwargs)
                 session_id = key[0] if key[0] != _DEFAULT_SESSION else None
@@ -301,9 +353,7 @@ class VeloPlugin:
                 session = key[0]
             else:
                 if found_key is not None:
-                    self._inflight.pop(found_key, None)
-                    if self._latest_key_by_session.get(found_key[0]) == found_key:
-                        self._latest_key_by_session.pop(found_key[0], None)
+                    self._remove_inflight_locked(found_key)
                     session = found_key[0]
                 else:
                     session = _session_key(kwargs)
@@ -318,7 +368,7 @@ class VeloPlugin:
                 fallback_text=response_text,
             )
             self._last_metrics = metrics
-            if not state.footer_emitted:
+            if not state.footer_emitted and not self._is_turn_emitted_locked(session, state.turn_id):
                 self._store_pending_footer_locked(session, metrics)
             should_log = not state.logged
             state.logged = True
@@ -335,7 +385,7 @@ class VeloPlugin:
         response_text: Optional[str] = None,
         **kwargs: Any,
     ) -> Optional[str]:
-        """Optionally append a styled performance footer to the assistant response."""
+        """Optionally append a styled performance footer to the assistant response (idempotent)."""
         if not self.config.enabled or not self.config.show_footer:
             return None
 
@@ -343,18 +393,30 @@ class VeloPlugin:
         if not text:
             return None
 
+        # Never stack duplicate footers if Hermes re-transforms or splits a long response.
+        if has_velo_footer(text):
+            return None
+
+        now = self._clock()
         session = _session_key(kwargs)
+        turn_id = _turn_key(kwargs)[1]
         metrics: Optional[TurnMetrics] = None
 
         with self._lock:
+            self._prune_stale_locked(now)
+            if self._is_turn_emitted_locked(session, turn_id):
+                return None
+
             metrics = self._pending_footer.pop(session, None)
             if metrics is None and session == _DEFAULT_SESSION and len(self._pending_footer) == 1:
                 _, metrics = self._pending_footer.popitem(last=True)
 
             if metrics is None:
-                _, state = self._find_inflight_locked(kwargs)
+                _, state = self._find_inflight_locked(kwargs, allow_emitted=False)
                 if state is not None and not state.footer_emitted:
-                    now = self._clock()
+                    if state.t_stream_end is None:
+                        state.t_stream_end = now
+                    state.touch(now)
                     model, provider, endpoint = extract_model_info(kwargs)
                     usage = extract_token_usage(kwargs)
                     state.update_metadata(model=model, provider=provider, endpoint=endpoint)
@@ -367,6 +429,12 @@ class VeloPlugin:
                     )
                     state.footer_emitted = True
                     self._last_metrics = metrics
+                    turn_id = turn_id or state.turn_id
+            else:
+                turn_id = turn_id or metrics.turn_id
+
+            if metrics is not None:
+                self._mark_turn_emitted_locked(session, turn_id, now)
 
         if metrics is None:
             return None

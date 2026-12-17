@@ -15,6 +15,7 @@ from velo.metrics import (
     extract_token_usage,
     format_last_report,
     format_summary_report,
+    has_velo_footer,
 )
 
 
@@ -260,3 +261,58 @@ def test_summary_and_last_reports_render_markdown() -> None:
     assert "Velo — Model Performance Summary" in table_md
     assert "| `deepseek-flash` | 1 |" in table_md
     assert "60.0" in table_md
+
+
+def test_buffered_burst_flush_falls_back_to_call_duration_instead_of_30k_tps() -> None:
+    # Reproduces DirectSDK buffering ~1000 tokens for 8.2s then flushing in 40ms
+    state = TurnState(
+        t_start=0.0,
+        t_first_token=8.20,
+        t_stream_end=8.24,
+        streaming=True,
+        chunk_count=2,
+        output_chars=4000,
+        model="claude-opus-5-5",
+        provider="claude-subscription-directsdk-experimental",
+    )
+    metrics = compute_turn_metrics(
+        state,
+        t_end=8.24,
+        usage=TokenUsage(completion_tokens=1000),
+    )
+
+    assert metrics.buffered_stream is True
+    assert metrics.ttft_ms is None  # Buffered wait is not true TTFT
+    # Falls back to 1000 / 8.24s = ~121.4 tok/s instead of 25,000 tok/s
+    assert metrics.tokens_per_second == pytest.approx(1000 / 8.24, rel=1e-4)
+    assert metrics.tokens_per_second < 200.0
+
+
+def test_long_durations_format_as_minutes_and_hours() -> None:
+    state = TurnState(
+        t_start=0.0,
+        t_call_start=315.0,
+        t_first_token=316.0,
+        t_stream_end=392.6,
+        streaming=True,
+        tool_calls=20,
+        tool_time_s=315.0,
+        model="claude-opus-5-5",
+    )
+    metrics = compute_turn_metrics(
+        state,
+        t_end=392.6,
+        usage=TokenUsage(completion_tokens=3000),
+    )
+    footer = metrics.format_footer(style="rich", include_model=True)
+    assert "`gen 1m 17s`" in footer
+    assert "`tools 5m 15s (20)`" in footer
+    assert "`turn 6m 33s`" in footer
+
+
+def test_has_velo_footer_detects_all_styles() -> None:
+    assert has_velo_footer("Hello\n\n> ⚡ **`64.2 tok/s`** · `TTFT 180ms` · `312 tok` · `5.0s`")
+    assert has_velo_footer("Hello\n\n42.8 tok/s | TTFT 180ms | 312 tok | 7.5s")
+    assert has_velo_footer("Hello\n\n🚀 42.8 tok/s · 180ms · 312 tok")
+    assert has_velo_footer("Hello\n\nTTFT 200ms | tok n/a | 2.2s")
+    assert not has_velo_footer("Regular assistant reply with no footer.")

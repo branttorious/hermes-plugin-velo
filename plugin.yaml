@@ -1,6 +1,6 @@
 name: velo
 label: Velo LLM Performance Metrics
-version: "0.3.0"
+version: "0.3.1"
 description: "Lightweight LLM performance tachometer measuring tok/s, TTFT, generation vs tool latency, and token counts per model call."
 kind: standalone
 author: branttorious

@@ -396,3 +396,152 @@ def test_root_directory_plugin_entrypoint_loads_like_hermes(tmp_path: Path) -> N
         assert "velo" in ctx.commands
     finally:
         plugin.close(timeout=2.0)
+
+
+def test_transform_is_idempotent_and_never_stacks_footers_on_long_outputs(tmp_path: Path) -> None:
+    clock = FakeClock(initial=0.0)
+    ctx = FakePluginContext(data_dir=tmp_path / "data")
+    plugin = register(ctx, clock=clock, env={})
+
+    try:
+        ctx.hooks["pre_llm_call"](session_id="s1", turn_id="t1", model="claude-opus-5-5")
+        clock.advance(0.5)
+        ctx.hooks["on_stream_start"](session_id="s1", turn_id="t1")
+        ctx.hooks["on_stream_delta"](session_id="s1", turn_id="t1", delta="Long response " * 100)
+        clock.advance(5.0)
+        ctx.hooks["on_stream_end"](session_id="s1", turn_id="t1")
+        ctx.hooks["post_llm_call"](
+            session_id="s1",
+            turn_id="t1",
+            usage={"completion_tokens": 250},
+        )
+
+        first = ctx.hooks["transform_llm_output"](
+            response_text="Long response " * 100,
+            session_id="s1",
+            turn_id="t1",
+        )
+        assert first is not None
+        assert first.count("tok/s") == 1
+
+        # Re-passing already-footered text must NOT append a second footer
+        assert (
+            ctx.hooks["transform_llm_output"](
+                response_text=first,
+                session_id="s1",
+                turn_id="t1",
+            )
+            is None
+        )
+        # Even if a second post_llm_call fires for the same turn_id, turn stays deduplicated
+        ctx.hooks["post_llm_call"](
+            session_id="s1",
+            turn_id="t1",
+            usage={"completion_tokens": 250},
+        )
+        assert (
+            ctx.hooks["transform_llm_output"](
+                response_text="Second chunk of same turn",
+                session_id="s1",
+                turn_id="t1",
+            )
+            is None
+        )
+    finally:
+        plugin.close(timeout=2.0)
+
+
+def test_zombie_turn_never_carries_over_tools_or_grows_for_days(tmp_path: Path) -> None:
+    """Reproduces the 25-tool / 449,724s zombie state bug when an SDK omits post_llm_call/pre_llm_call."""
+    clock = FakeClock(initial=0.0)
+    ctx = FakePluginContext(data_dir=tmp_path / "data")
+    plugin = register(ctx, clock=clock, env={})
+
+    try:
+        # Turn 1: runs tools and emits footer via transform_llm_output, post_llm_call never fires
+        ctx.hooks["pre_llm_call"](session_id="sdk", model="claude-opus-5-5")
+        ctx.hooks["pre_tool_call"](session_id="sdk")
+        clock.advance(60.0)
+        ctx.hooks["post_tool_call"](session_id="sdk")
+        clock.advance(1.0)
+        ctx.hooks["on_stream_start"](session_id="sdk")
+        ctx.hooks["on_stream_delta"](session_id="sdk", delta="Turn 1 reply.")
+        clock.advance(2.0)
+        out1 = ctx.hooks["transform_llm_output"](response_text="Turn 1 reply.", session_id="sdk")
+        assert out1 is not None
+        assert "`tools 1m (1)`" in out1
+
+        # 5 days pass with no activity!
+        clock.advance(5 * 86400)
+
+        # Turn 2 begins directly via on_stream_start (SDK skipped pre_llm_call)
+        ctx.hooks["on_stream_start"](session_id="sdk")
+        clock.advance(0.3)
+        ctx.hooks["on_stream_delta"](session_id="sdk", delta="Fresh turn 2 reply " * 20)
+        clock.advance(2.0)
+        ctx.hooks["on_stream_end"](session_id="sdk")
+        out2 = ctx.hooks["transform_llm_output"](
+            response_text="Fresh turn 2 reply " * 20,
+            session_id="sdk",
+        )
+        assert out2 is not None
+        assert plugin.last_metrics is not None
+        # Must be a clean new turn: 0 tools, ~2.0s gen (NOT 5 days!)
+        assert plugin.last_metrics.tool_calls == 0
+        assert plugin.last_metrics.generation_ms == pytest.approx(2000.0)
+        assert plugin.last_metrics.total_latency_ms == pytest.approx(2300.0)
+        assert "tools" not in out2
+    finally:
+        plugin.close(timeout=2.0)
+
+
+def test_abandoned_inflight_turn_evicted_after_idle_ttl(tmp_path: Path) -> None:
+    clock = FakeClock(initial=0.0)
+    ctx = FakePluginContext(data_dir=tmp_path / "data")
+    plugin = register(ctx, clock=clock, env={})
+
+    try:
+        ctx.hooks["pre_llm_call"](session_id="abandoned", model="claude-opus-5-5")
+        clock.advance(1.0)
+        ctx.hooks["on_stream_start"](session_id="abandoned")
+        ctx.hooks["on_stream_delta"](session_id="abandoned", delta="partial...")
+
+        # Abandoned for >10 minutes without any hook activity
+        clock.advance(1200.0)
+
+        # A stray transform_llm_output later must NOT emit a bogus 20-minute gen footer
+        assert (
+            ctx.hooks["transform_llm_output"](
+                response_text="stray text",
+                session_id="abandoned",
+            )
+            is None
+        )
+    finally:
+        plugin.close(timeout=2.0)
+
+
+def test_short_tail_stream_does_not_divide_full_concatenated_response_text(tmp_path: Path) -> None:
+    clock = FakeClock(initial=0.0)
+    ctx = FakePluginContext(data_dir=tmp_path / "data")
+    plugin = register(ctx, clock=clock, env={})
+
+    try:
+        ctx.hooks["pre_llm_call"](session_id="s1", model="claude-opus-5-5")
+        clock.advance(1.0)
+        ctx.hooks["on_stream_start"](session_id="s1")
+        ctx.hooks["on_stream_delta"](session_id="s1", delta="Done.")
+        clock.advance(0.04)  # 40ms tail stream for 5 chars
+        ctx.hooks["on_stream_end"](session_id="s1")
+
+        # Huge assembled multi-segment response passed to transform_llm_output
+        huge_text = "Previously accumulated output text. " * 200
+        out = ctx.hooks["transform_llm_output"](response_text=huge_text, session_id="s1")
+        assert out is not None
+        assert plugin.last_metrics is not None
+        # Should estimate from the 5-char stream ("Done."), NOT from the 7,200-char huge_text!
+        assert plugin.last_metrics.output_chars == len("Done.")
+        assert plugin.last_metrics.tokens_per_second is not None
+        assert plugin.last_metrics.tokens_per_second < 100.0
+    finally:
+        plugin.close(timeout=2.0)
