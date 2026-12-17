@@ -1,13 +1,13 @@
-# tach — Hermes Agent LLM Performance Plugin
+# velo — Hermes Agent LLM Performance Plugin
 
-`tach` is a lightweight, zero-dependency, updatable [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that measures and reports LLM performance metrics for every model call:
+`velo` is a lightweight, zero-dependency, updatable [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that measures and reports LLM performance metrics for every model call:
 
 - **Generation throughput** (`tok/s`, strictly excluding TTFT on streaming calls, with speed-tier badge)
-- **Tool-aware Time to First Token (TTFT)** in milliseconds (separating prior tool-call execution from final LLM TTFT!)
+- **Tool-aware Time to First Token (TTFT)** in milliseconds (separating prior tool-call execution from final LLM TTFT)
 - **Generation, tool, and total turn latency**
 - **Token counts** (exact prompt/completion/total from OpenAI, Anthropic, and Gemini schemas — with automatic BPE-aware `~` fallback for local endpoints like vLLM/SGLang/llama.cpp that omit streaming `usage`)
 - **Active model, provider, and endpoint**
-- **`/tach` slash command** for live session & all-time model leaderboards
+- **`/velo` slash command** for live session & all-time model leaderboards
 
 ### Footer Styles
 
@@ -27,18 +27,19 @@ On multi-step turns with tool calls:
 🚀 42.8 tok/s · 180ms · 312 tok
 ```
 
-### Slash Command (`/tach`)
+### Slash Command (`/velo`)
 
-- `/tach` — Model performance leaderboard for the current session (falls back to JSONL history)
-- `/tach last` — Detailed diagnostic breakdown of the most recent turn (`tok/s`, `ch/s`, TTFT, gen/tool/turn latency, exact vs estimated tokens)
-- `/tach history` — All-time model comparison across `<HERMES_HOME>/plugin-data/tach/metrics.jsonl`
-- `/tach reset` — Clear in-memory session stats without touching historical JSONL logs
+- `/velo` — Model performance leaderboard for the current session (falls back to JSONL history)
+- `/velo last` — Detailed diagnostic breakdown of the most recent turn (`tok/s`, `ch/s`, TTFT, gen/tool/turn latency, exact vs estimated tokens)
+- `/velo history` — All-time model comparison across `<HERMES_HOME>/plugin-data/velo/metrics.jsonl`
+- `/velo reset` — Clear in-memory session stats without touching historical JSONL logs
 
 ## Architecture & Overhead
 
+- **Zero dependencies & multi-agent safe:** Pure Python standard library with no `pyproject.toml` build backend, so `velo` can be enabled across any number of Hermes agents/profiles simultaneously with zero `uv lock` workspace collisions.
 - **Hot-path overhead:** Streaming chunk hooks (`on_stream_delta`) only capture a monotonic `time.perf_counter()` timestamp on the first non-empty chunk and increment two integer counters — no disk I/O or JSON serialization on the token path.
 - **Non-blocking JSONL logging:** Metrics records are enqueued via `queue.put_nowait()` to a bounded background daemon thread so slow disk I/O never skews latency measurements.
-- **Upgrade isolation:** User settings live in `~/.hermes/config.yaml` (or `~/.hermes/plugin-data/tach/config.yaml`) and JSONL logs default to `~/.hermes/plugin-data/tach/metrics.jsonl` — completely outside the plugin code directory.
+- **Upgrade isolation:** User settings live in `~/.hermes/config.yaml` (or `~/.hermes/plugin-data/velo/config.yaml`) and JSONL logs default to `~/.hermes/plugin-data/velo/metrics.jsonl` — completely outside the plugin code directory.
 
 ## Installation
 
@@ -51,27 +52,27 @@ hermes plugins install https://github.com/branttorious/hermes-plugin-velo.git --
 ### Option 2: Git Clone into Hermes Plugins Directory
 
 ```bash
-git clone https://github.com/branttorious/hermes-plugin-velo.git ~/.hermes/plugins/tach
-hermes plugins enable tach
+git clone https://github.com/branttorious/hermes-plugin-velo.git ~/.hermes/plugins/velo
+hermes plugins enable velo
 ```
 
 On Windows PowerShell:
 
 ```powershell
-git clone https://github.com/branttorious/hermes-plugin-velo.git "$HOME\.hermes\plugins\tach"
-hermes plugins enable tach
+git clone https://github.com/branttorious/hermes-plugin-velo.git "$HOME\.hermes\plugins\velo"
+hermes plugins enable velo
 ```
 
 ## Configuration
 
-`tach` declares its full `config_schema` in `plugin.yaml`, so settings render automatically in Hermes Desktop (*Settings → Plugins*) and can be configured under `plugins.entries.tach.settings` in `~/.hermes/config.yaml`:
+`velo` declares its full `config_schema` in `plugin.yaml`, so settings render automatically in Hermes Desktop (*Settings → Plugins*) and can be configured under `plugins.entries.velo.settings` in `~/.hermes/config.yaml`:
 
 ```yaml
 plugins:
   enabled:
-    - tach
+    - velo
   entries:
-    tach:
+    velo:
       settings:
         enabled: true
         show_footer: true
@@ -82,7 +83,7 @@ plugins:
         include_token_breakdown: false
         estimate_tokens_fallback: true
         jsonl_log_enabled: true
-        jsonl_log_path: ""            # defaults to ~/.hermes/plugin-data/tach/metrics.jsonl
+        jsonl_log_path: ""            # defaults to ~/.hermes/plugin-data/velo/metrics.jsonl
         log_queue_maxsize: 1024
 ```
 
@@ -99,30 +100,30 @@ plugins:
 | `include_token_breakdown` | `bool` | `false` | Show `prompt in / completion out (total tok)` instead of compact output tokens. |
 | `estimate_tokens_fallback` | `bool` | `true` | Estimate output tokens (prefixed with `~`) when a provider omits usage metadata. |
 | `jsonl_log_enabled` | `bool` | `true` | Enable append-only JSONL logging for comparing models/endpoints over time. |
-| `jsonl_log_path` | `str` | `""` | Custom JSONL path (supports `~` and env vars). Blank uses `<HERMES_HOME>/plugin-data/tach/metrics.jsonl`. |
+| `jsonl_log_path` | `str` | `""` | Custom JSONL path (supports `~` and env vars). Blank uses `<HERMES_HOME>/plugin-data/velo/metrics.jsonl`. |
 | `log_queue_maxsize` | `int` | `1024` | Bounded queue capacity for the background JSONL writer. |
 
 ### Environment Variable Overrides
 
-Any setting can be overridden with `HERMES_TACH_<KEY>` (e.g. `HERMES_TACH_FOOTER_STYLE=compact`, `HERMES_TACH_SHOW_FOOTER=false`, `HERMES_TACH_JSONL_LOG_PATH=/tmp/bench.jsonl`).
+Any setting can be overridden with `HERMES_VELO_<KEY>` (e.g. `HERMES_VELO_FOOTER_STYLE=compact`, `HERMES_VELO_SHOW_FOOTER=false`, `HERMES_VELO_JSONL_LOG_PATH=/tmp/bench.jsonl`).
 
-## Updating `tach` Safely
+## Updating `velo` Safely
 
-Because user configuration (`~/.hermes/config.yaml`) and logs (`~/.hermes/plugin-data/tach/`) live outside the plugin directory and new config keys always fall back to defaults, upgrading never overwrites your settings or historical metrics:
+Because user configuration (`~/.hermes/config.yaml`) and logs (`~/.hermes/plugin-data/velo/`) live outside the plugin directory and new config keys always fall back to defaults, upgrading never overwrites your settings or historical metrics:
 
 - **Git-based installs (Linux / macOS):**
   ```bash
-  ~/.hermes/plugins/tach/scripts/update.sh
+  ~/.hermes/plugins/velo/scripts/update.sh
   # or:
-  git -C ~/.hermes/plugins/tach pull --ff-only
+  git -C ~/.hermes/plugins/velo pull --ff-only
   ```
 - **Git-based installs (Windows PowerShell):**
   ```powershell
-  & "$HOME\.hermes\plugins\tach\scripts\update.ps1"
+  & "$HOME\.hermes\plugins\velo\scripts\update.ps1"
   ```
 - **Native Hermes CLI (catalog installs):**
   ```bash
-  hermes plugins update tach
+  hermes plugins update velo
   ```
 
 ## Development & Testing

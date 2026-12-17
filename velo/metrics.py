@@ -1,4 +1,4 @@
-"""Timing math, token usage extraction, BPE estimation, rich footers, and /tach reports."""
+"""Timing math, token usage extraction, BPE estimation, rich footers, and /velo reports."""
 
 from __future__ import annotations
 
@@ -277,14 +277,8 @@ class TurnState:
             self.t_call_start = self.t_start
 
     def begin_stream(self, now: float) -> None:
-        """Start (or restart) tracking the active streamed LLM response.
-
-        In multi-iteration agent turns, earlier streams may precede tool calls;
-        resetting per-stream counters ensures TTFT and generation throughput
-        reflect the final response rather than including prior tool execution.
-        """
+        """Start (or restart) tracking the active streamed LLM response."""
         if self.stream_count > 0 and self.t_stream_end is not None:
-            # New LLM stream in the same turn (e.g. after tool calls or interim output)
             self.t_call_start = max(self.t_call_start or self.t_start, self.t_stream_end)
             self.t_first_token = None
             self.t_stream_end = None
@@ -303,7 +297,6 @@ class TurnState:
         if self._tool_starts:
             started = self._tool_starts.pop()
             self.tool_time_s += max(0.0, now - started)
-        # The next LLM call in the agent loop begins right after this tool completes.
         self.t_call_start = now
         self.t_first_token = None
         self.t_stream_end = None
@@ -514,7 +507,7 @@ class TurnMetrics:
             else:
                 pills.append(speed_str)
         elif show_speed_icon:
-            pills.append("⏱️ **`tach`**")
+            pills.append("⏱️ **`velo`**")
 
         if self.ttft_ms is not None:
             pills.append(f"`TTFT {self.ttft_ms:.0f}ms`")
@@ -558,13 +551,7 @@ def compute_turn_metrics(
     fallback_text_chars: int = 0,
     timestamp: Optional[str] = None,
 ) -> TurnMetrics:
-    """Compute TurnMetrics from a completed TurnState and end timestamp.
-
-    For streaming responses where first-token timing is captured, ``tokens_per_second``
-    excludes TTFT (computed strictly over ``t_end - t_first_token``). On multi-step
-    turns with tool calls, TTFT is measured from the final LLM call start (after the
-    last tool finished) so tool execution time never inflates TTFT.
-    """
+    """Compute TurnMetrics from a completed TurnState and end timestamp."""
     effective_end = state.t_stream_end if state.t_stream_end is not None else t_end
     call_start = state.t_call_start if state.t_call_start is not None else state.t_start
 
@@ -600,13 +587,11 @@ def compute_turn_metrics(
         if total_tokens is None and prompt_tokens is not None:
             total_tokens = prompt_tokens + completion_tokens
 
-    # Throughput duration: strictly generation window for streaming, call duration for non-streaming.
     rate_s: Optional[float] = None
     if state.streaming and generation_s is not None:
         if generation_s > 0.0:
             rate_s = generation_s
         elif call_s > 0.0:
-            # Single-chunk stream edge case where t_first_token == t_end.
             rate_s = call_s
     elif call_s > 0.0:
         rate_s = call_s
@@ -648,7 +633,7 @@ def compute_turn_metrics(
 
 
 def format_last_report(metrics: Optional[TurnMetrics]) -> str:
-    """Format a detailed diagnostic breakdown for ``/tach last``."""
+    """Format a detailed diagnostic breakdown for ``/velo last``."""
     if metrics is None:
         return "No LLM calls recorded in this session yet."
 
@@ -662,7 +647,7 @@ def format_last_report(metrics: Optional[TurnMetrics]) -> str:
     tok_src = "estimated" if metrics.tokens_estimated else "provider"
 
     lines = [
-        f"### {icon} Tach — Last Turn",
+        f"### {icon} Velo — Last Turn",
         f"- **Model:** `{label}`" + (f" (`{metrics.endpoint}`)" if metrics.endpoint else ""),
         f"- **Throughput:** **`{tps}`** ({cps})",
         f"- **TTFT:** `{ttft}` · **Generation:** `{gen}` · **Total Turn:** `{_format_duration(metrics.total_latency_ms)}`",
@@ -685,9 +670,9 @@ def format_last_report(metrics: Optional[TurnMetrics]) -> str:
 def format_summary_report(
     records: Sequence[Mapping[str, Any]],
     *,
-    title: str = "Tach — Model Performance Summary",
+    title: str = "Velo — Model Performance Summary",
 ) -> str:
-    """Format a Markdown benchmark leaderboard across models for ``/tach``."""
+    """Format a Markdown benchmark leaderboard across models for ``/velo``."""
     if not records:
         return f"### ⏱️ {title}\nNo metrics recorded yet. Send a message first!"
 
@@ -742,5 +727,5 @@ def format_summary_report(
     ]
     lines.extend(row for _, row in rows)
     lines.append("")
-    lines.append("*Tip: `/tach last` for last turn · `/tach history` for all-time JSONL · `/tach reset` to clear session*")
+    lines.append("*Tip: `/velo last` for last turn · `/velo history` for all-time JSONL · `/velo reset` to clear session*")
     return "\n".join(lines)

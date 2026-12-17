@@ -1,6 +1,6 @@
-name: tach
-label: Tach LLM Performance Metrics
-version: "0.2.1"
+name: velo
+label: Velo LLM Performance Metrics
+version: "0.3.0"
 description: "Lightweight LLM performance tachometer measuring tok/s, TTFT, generation vs tool latency, and token counts per model call."
 kind: standalone
 author: branttorious
@@ -34,7 +34,7 @@ config_schema:
   - name: enabled
     type: boolean
     default: true
-    label: "Enable Tach"
+    label: "Enable Velo"
     description: "Master toggle for collecting and reporting LLM performance metrics."
 
   - name: show_footer
@@ -90,7 +90,7 @@ config_schema:
     type: string
     default: ""
     label: "JSONL Log Path"
-    description: "Custom JSONL log path. Leave blank to use <HERMES_HOME>/plugin-data/tach/metrics.jsonl."
+    description: "Custom JSONL log path. Leave blank to use <HERMES_HOME>/plugin-data/velo/metrics.jsonl."
 
   - name: log_queue_maxsize
     type: number

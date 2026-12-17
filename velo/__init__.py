@@ -1,6 +1,6 @@
-"""tach: Lightweight LLM performance tachometer plugin for Hermes Agent."""
+"""velo: Lightweight LLM performance tachometer plugin for Hermes Agent."""
 
-from .config import PLUGIN_NAME, PLUGIN_VERSION, TachConfig, load_config
+from .config import PLUGIN_NAME, PLUGIN_VERSION, VeloConfig, load_config
 from .logger import AsyncJsonlWriter
 from .metrics import (
     TokenUsage,
@@ -11,7 +11,7 @@ from .metrics import (
     format_last_report,
     format_summary_report,
 )
-from .plugin import TachPlugin, register
+from .plugin import VeloPlugin, register
 
 __version__ = PLUGIN_VERSION
 
@@ -20,8 +20,8 @@ __all__ = [
     "PLUGIN_VERSION",
     "__version__",
     "AsyncJsonlWriter",
-    "TachConfig",
-    "TachPlugin",
+    "VeloConfig",
+    "VeloPlugin",
     "TokenUsage",
     "TurnMetrics",
     "TurnState",

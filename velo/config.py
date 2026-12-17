@@ -1,4 +1,4 @@
-"""Configuration loading, upgrade-safe defaults, and external path resolution for tach."""
+"""Configuration loading, upgrade-safe defaults, and external path resolution for velo."""
 
 from __future__ import annotations
 
@@ -10,10 +10,12 @@ from typing import Any, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_NAME = "tach"
-PLUGIN_VERSION = "0.2.1"
+PLUGIN_NAME = "velo"
+_LEGACY_PLUGIN_NAME = "tach"
+PLUGIN_VERSION = "0.3.0"
 
-_ENV_PREFIX = "HERMES_TACH_"
+_ENV_PREFIX = "HERMES_VELO_"
+_LEGACY_ENV_PREFIX = "HERMES_TACH_"
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off"})
 _FOOTER_STYLES = frozenset({"rich", "compact", "minimal"})
@@ -44,22 +46,22 @@ def _coerce_bool(value: Any, default: bool, key: str) -> bool:
             return True
         if normalized in _FALSE_STRINGS:
             return False
-    logger.warning("tach: invalid boolean for config key %r (%r); using default %r", key, value, default)
+    logger.warning("velo: invalid boolean for config key %r (%r); using default %r", key, value, default)
     return default
 
 
 def _coerce_int(value: Any, default: int, key: str, *, min_value: int = 1) -> int:
     if isinstance(value, bool):
-        logger.warning("tach: invalid integer for config key %r (%r); using default %r", key, value, default)
+        logger.warning("velo: invalid integer for config key %r (%r); using default %r", key, value, default)
         return default
     try:
         parsed = int(value)
     except (TypeError, ValueError):
-        logger.warning("tach: invalid integer for config key %r (%r); using default %r", key, value, default)
+        logger.warning("velo: invalid integer for config key %r (%r); using default %r", key, value, default)
         return default
     if parsed < min_value:
         logger.warning(
-            "tach: config key %r=%d below minimum %d; using default %d",
+            "velo: config key %r=%d below minimum %d; using default %d",
             key,
             parsed,
             min_value,
@@ -76,7 +78,7 @@ def _coerce_str(value: Any, default: str, key: str) -> str:
         return value
     if isinstance(value, (int, float, Path)):
         return str(value)
-    logger.warning("tach: invalid string for config key %r (%r); using default %r", key, value, default)
+    logger.warning("velo: invalid string for config key %r (%r); using default %r", key, value, default)
     return default
 
 
@@ -86,7 +88,7 @@ def _coerce_enum(value: Any, allowed: frozenset[str], default: str, key: str) ->
         if normalized in allowed:
             return normalized
     logger.warning(
-        "tach: invalid option for config key %r (%r); expected one of %s, using default %r",
+        "velo: invalid option for config key %r (%r); expected one of %s, using default %r",
         key,
         value,
         sorted(allowed),
@@ -96,8 +98,8 @@ def _coerce_enum(value: Any, allowed: frozenset[str], default: str, key: str) ->
 
 
 @dataclass(frozen=True)
-class TachConfig:
-    """Validated, immutable runtime configuration for the tach plugin.
+class VeloConfig:
+    """Validated, immutable runtime configuration for the velo plugin.
 
     Missing keys always fall back to defaults and unknown keys are ignored,
     ensuring older user configs continue working seamlessly across upgrades.
@@ -121,8 +123,8 @@ class TachConfig:
         raw: Optional[Mapping[str, Any]] = None,
         *,
         env: Optional[Mapping[str, str]] = None,
-    ) -> "TachConfig":
-        """Build a TachConfig from a partial/legacy mapping and optional env overrides."""
+    ) -> "VeloConfig":
+        """Build a VeloConfig from a partial/legacy mapping and optional env overrides."""
         defaults = cls()
         merged: dict[str, Any] = {}
         if isinstance(raw, Mapping):
@@ -132,6 +134,9 @@ class TachConfig:
 
         env_map = os.environ if env is None else env
         for key in _CONFIG_KEYS:
+            legacy_env_key = f"{_LEGACY_ENV_PREFIX}{key.upper()}"
+            if legacy_env_key in env_map and env_map[legacy_env_key] != "":
+                merged[key] = env_map[legacy_env_key]
             env_key = f"{_ENV_PREFIX}{key.upper()}"
             if env_key in env_map and env_map[env_key] != "":
                 merged[key] = env_map[env_key]
@@ -265,37 +270,41 @@ def _load_yaml_file(path: Path) -> Mapping[str, Any]:
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError:
-        logger.debug("tach: PyYAML not installed; skipping YAML config file %s", path)
+        logger.debug("velo: PyYAML not installed; skipping YAML config file %s", path)
         return {}
     try:
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
     except Exception as exc:
-        logger.warning("tach: failed to parse config file %s: %s", path, exc)
+        logger.warning("velo: failed to parse config file %s: %s", path, exc)
         return {}
     return loaded if isinstance(loaded, Mapping) else {}
 
 
-def _extract_plugin_settings_from_hermes_config(doc: Mapping[str, Any]) -> dict[str, Any]:
-    """Extract tach settings from Hermes main config.yaml."""
-    plugins = doc.get("plugins")
-    if not isinstance(plugins, Mapping):
-        return {}
-
-    # Standard Hermes schema: plugins.entries.<plugin>.settings
+def _extract_named_settings(plugins: Mapping[str, Any], name: str) -> dict[str, Any]:
     entries = plugins.get("entries")
     if isinstance(entries, Mapping):
-        entry = entries.get(PLUGIN_NAME)
+        entry = entries.get(name)
         if isinstance(entry, Mapping):
             settings = entry.get("settings")
             if isinstance(settings, Mapping):
                 return dict(settings)
 
-    # Shorthand fallback: plugins.<plugin>
-    direct = plugins.get(PLUGIN_NAME)
+    direct = plugins.get(name)
     if isinstance(direct, Mapping):
         return dict(direct)
 
     return {}
+
+
+def _extract_plugin_settings_from_hermes_config(doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract velo settings from Hermes main config.yaml (with legacy tach fallback)."""
+    plugins = doc.get("plugins")
+    if not isinstance(plugins, Mapping):
+        return {}
+
+    merged = _extract_named_settings(plugins, _LEGACY_PLUGIN_NAME)
+    merged.update(_extract_named_settings(plugins, PLUGIN_NAME))
+    return merged
 
 
 def _extract_ctx_config(ctx: Any) -> dict[str, Any]:
@@ -312,7 +321,6 @@ def _extract_ctx_config(ctx: Any) -> dict[str, Any]:
 
     get_config = getattr(ctx, "get_config", None)
     if callable(get_config):
-        # Try 0-arg full dict retrieval first
         try:
             full = get_config()
             if isinstance(full, Mapping):
@@ -321,9 +329,8 @@ def _extract_ctx_config(ctx: Any) -> dict[str, Any]:
         except TypeError:
             pass
         except Exception as exc:
-            logger.debug("tach: ctx.get_config() raised %s", exc)
+            logger.debug("velo: ctx.get_config() raised %s", exc)
 
-        # Fallback: query known keys individually
         sentinel = object()
         for key in _CONFIG_KEYS:
             try:
@@ -346,16 +353,16 @@ def load_config(
     *,
     env: Optional[Mapping[str, str]] = None,
     overrides: Optional[Mapping[str, Any]] = None,
-) -> tuple[TachConfig, Path]:
-    """Load TachConfig from external Hermes config, PluginContext, and env vars.
+) -> tuple[VeloConfig, Path]:
+    """Load VeloConfig from external Hermes config, PluginContext, and env vars.
 
     Precedence (lowest to highest):
       1. Built-in defaults
-      2. ``<HERMES_HOME>/config.yaml`` (``plugins.entries.tach.settings`` or ``plugins.tach``)
+      2. ``<HERMES_HOME>/config.yaml`` (``plugins.entries.velo.settings``; legacy ``tach`` fallback)
       3. ``<data_dir>/config.yaml`` (optional user override file outside repo)
       4. ``ctx.get_config()`` / ``ctx.config``
       5. Explicit ``overrides`` mapping
-      6. ``HERMES_TACH_*`` environment variables
+      6. ``HERMES_VELO_*`` environment variables (legacy ``HERMES_TACH_*`` fallback)
     """
     hermes_home = resolve_hermes_home(ctx, env=env)
     data_dir = resolve_plugin_data_dir(ctx, env=env)
@@ -374,4 +381,4 @@ def load_config(
     if isinstance(overrides, Mapping):
         merged.update(overrides)
 
-    return TachConfig.from_mapping(merged, env=env), data_dir
+    return VeloConfig.from_mapping(merged, env=env), data_dir

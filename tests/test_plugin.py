@@ -1,4 +1,4 @@
-"""End-to-end lifecycle tests for TachPlugin, tool-aware TTFT, /tach command, and Hermes loading."""
+"""End-to-end lifecycle tests for VeloPlugin, tool-aware TTFT, /velo command, and Hermes loading."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from typing import Any, Callable
 
 import pytest
 
-from tach.config import TachConfig
-from tach.plugin import CORE_HOOKS, STREAM_HOOKS, TOOL_HOOKS, TachPlugin, register
+from velo.config import VeloConfig
+from velo.plugin import CORE_HOOKS, STREAM_HOOKS, TOOL_HOOKS, VeloPlugin, register
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -61,7 +61,7 @@ class FakePluginContext:
 
 def test_full_streaming_turn_lifecycle_and_jsonl_output(tmp_path: Path) -> None:
     clock = FakeClock(initial=10.0)
-    data_dir = tmp_path / "plugin-data" / "tach"
+    data_dir = tmp_path / "plugin-data" / "velo"
     ctx = FakePluginContext(
         config={
             "show_footer": True,
@@ -94,15 +94,12 @@ def test_full_streaming_turn_lifecycle_and_jsonl_output(tmp_path: Path) -> None:
         clock.advance(0.05)
         ctx.hooks["on_stream_start"](session_id="sess-1", turn_id="turn-1")
 
-        # Empty delta should NOT trigger TTFT
         clock.advance(0.05)
         ctx.hooks["on_stream_delta"](session_id="sess-1", turn_id="turn-1", delta="")
 
-        # First real delta at t=10.180 -> TTFT = 180ms
         clock.advance(0.08)
         ctx.hooks["on_stream_delta"](session_id="sess-1", turn_id="turn-1", delta="Hello ")
 
-        # Subsequent deltas until t=17.470 -> generation = 7.29s
         clock.advance(7.29)
         ctx.hooks["on_stream_delta"](session_id="sess-1", turn_id="turn-1", delta="world!")
         ctx.hooks["on_stream_end"](session_id="sess-1", turn_id="turn-1")
@@ -120,7 +117,6 @@ def test_full_streaming_turn_lifecycle_and_jsonl_output(tmp_path: Path) -> None:
         )
         assert transformed == "Hello world!\n\n---\n42.8 tok/s | TTFT 180ms | 312 tok | 7.5s"
 
-        # Calling transform_llm_output again without a new turn returns None (no double footer)
         assert (
             ctx.hooks["transform_llm_output"](
                 response_text="Second call",
@@ -156,7 +152,6 @@ def test_full_streaming_turn_lifecycle_and_jsonl_output(tmp_path: Path) -> None:
 def test_multi_step_tool_turn_separates_tool_time_from_final_ttft_and_estimates_local_tokens(
     tmp_path: Path,
 ) -> None:
-    """Reproduces a local Spark model turn with tool calls & no provider usage metadata."""
     clock = FakeClock(initial=0.0)
     ctx = FakePluginContext(data_dir=tmp_path / "data")
     plugin = register(ctx, clock=clock, env={})
@@ -167,7 +162,6 @@ def test_multi_step_tool_turn_separates_tool_time_from_final_ttft_and_estimates_
             model="deepseek-flash",
             provider="custom",
         )
-        # Initial planning takes 0.5s, then 2 tool calls run for 40.4s total
         clock.advance(0.5)
         ctx.hooks["pre_tool_call"](session_id="spark", tool_name="terminal")
         clock.advance(20.0)
@@ -177,37 +171,30 @@ def test_multi_step_tool_turn_separates_tool_time_from_final_ttft_and_estimates_
         ctx.hooks["pre_tool_call"](session_id="spark", tool_name="read_file")
         clock.advance(20.4)
         ctx.hooks["post_tool_call"](session_id="spark", tool_name="read_file")
-        # Last tool finished at t = 41.1s
 
-        # Final LLM call TTFT is 0.42s (at t = 41.52s)
         clock.advance(0.42)
         ctx.hooks["on_stream_start"](session_id="spark")
-        body = "Checked everything end to end on the hub and verified all 25 unit tests passed. " * 10
+        body = "Checked everything end to end on the hub and verified all unit tests passed. " * 10
         ctx.hooks["on_stream_delta"](session_id="spark", delta=body[:40])
 
-        # Stream generates for 5.68s -> ends at t = 47.2s
         clock.advance(5.68)
         ctx.hooks["on_stream_delta"](session_id="spark", delta=body[40:])
         ctx.hooks["on_stream_end"](session_id="spark")
 
-        # Local provider omits usage completely; transform runs before post_llm_call
         out = ctx.hooks["transform_llm_output"](response_text=body, session_id="spark")
         ctx.hooks["post_llm_call"](session_id="spark", assistant_response=body)
 
         assert out is not None
         assert plugin.last_metrics is not None
-        # TTFT must be 420ms (NOT 41,520ms!)
         assert plugin.last_metrics.ttft_ms == pytest.approx(420.0)
         assert plugin.last_metrics.generation_ms == pytest.approx(5680.0)
         assert plugin.last_metrics.total_latency_ms == pytest.approx(47200.0)
         assert plugin.last_metrics.tool_calls == 2
         assert plugin.last_metrics.tool_time_ms == pytest.approx(40400.0)
-        # tok/s MUST register via auto token estimation
         assert plugin.last_metrics.tokens_estimated is True
         assert plugin.last_metrics.tokens_per_second is not None
         assert plugin.last_metrics.tokens_per_second > 15.0
 
-        # Rich footer renders cleanly with speed badge, TTFT, gen, tools, turn, and model
         assert "`TTFT 420ms`" in out
         assert "tok/s" in out
         assert "`gen 5.7s`" in out
@@ -218,14 +205,14 @@ def test_multi_step_tool_turn_separates_tool_time_from_final_ttft_and_estimates_
         plugin.close(timeout=2.0)
 
 
-def test_tach_slash_command_summary_last_history_and_reset(tmp_path: Path) -> None:
+def test_velo_slash_command_summary_last_history_and_reset(tmp_path: Path) -> None:
     clock = FakeClock(initial=0.0)
     data_dir = tmp_path / "data"
     ctx = FakePluginContext(data_dir=data_dir)
     plugin = register(ctx, clock=clock, env={})
 
     try:
-        assert "tach" in ctx.commands
+        assert "velo" in ctx.commands
         ctx.hooks["pre_llm_call"](session_id="s1", model="deepseek-flash", provider="custom")
         clock.advance(0.2)
         ctx.hooks["on_stream_start"](session_id="s1")
@@ -238,21 +225,20 @@ def test_tach_slash_command_summary_last_history_and_reset(tmp_path: Path) -> No
         )
         assert plugin.flush(timeout=2.0) is True
 
-        summary = ctx.commands["tach"]("")
-        assert "Tach — Session Performance" in summary
+        summary = ctx.commands["velo"]("")
+        assert "Velo — Session Performance" in summary
         assert "`deepseek-flash`" in summary
         assert "80.0" in summary
 
-        last = ctx.commands["tach"]("last")
-        assert "Tach — Last Turn" in last
+        last = ctx.commands["velo"]("last")
+        assert "Velo — Last Turn" in last
         assert "80.0 tok/s" in last
 
-        reset_msg = ctx.commands["tach"]("reset")
+        reset_msg = ctx.commands["velo"]("reset")
         assert "Cleared" in reset_msg
         assert plugin.last_metrics is None
 
-        # Historical JSONL still intact after session reset
-        history = ctx.commands["tach"]("history")
+        history = ctx.commands["velo"]("history")
         assert "All-Time Model Leaderboard" in history
         assert "`deepseek-flash`" in history
     finally:
@@ -337,8 +323,8 @@ def test_reverse_hook_order_transform_before_post_llm_call(tmp_path: Path) -> No
 
 def test_footer_toggle_and_master_disable(tmp_path: Path) -> None:
     clock = FakeClock(initial=0.0)
-    plugin_no_footer = TachPlugin(
-        config=TachConfig(enabled=True, show_footer=False, jsonl_log_enabled=False),
+    plugin_no_footer = VeloPlugin(
+        config=VeloConfig(enabled=True, show_footer=False, jsonl_log_enabled=False),
         data_dir=tmp_path,
         clock=clock,
     )
@@ -349,8 +335,8 @@ def test_footer_toggle_and_master_disable(tmp_path: Path) -> None:
     assert plugin_no_footer.last_metrics is not None
     assert plugin_no_footer.last_metrics.tokens_per_second == pytest.approx(50.0)
 
-    plugin_disabled = TachPlugin(
-        config=TachConfig(enabled=False, show_footer=True, jsonl_log_enabled=False),
+    plugin_disabled = VeloPlugin(
+        config=VeloConfig(enabled=False, show_footer=True, jsonl_log_enabled=False),
         data_dir=tmp_path,
         clock=clock,
     )
@@ -363,8 +349,8 @@ def test_footer_toggle_and_master_disable(tmp_path: Path) -> None:
 
 def test_interleaved_sessions_remain_isolated(tmp_path: Path) -> None:
     clock = FakeClock(initial=0.0)
-    plugin = TachPlugin(
-        config=TachConfig(
+    plugin = VeloPlugin(
+        config=VeloConfig(
             enabled=True,
             show_footer=True,
             footer_style="compact",
@@ -393,7 +379,7 @@ def test_interleaved_sessions_remain_isolated(tmp_path: Path) -> None:
 
 def test_root_directory_plugin_entrypoint_loads_like_hermes(tmp_path: Path) -> None:
     spec = importlib.util.spec_from_file_location(
-        "hermes_loaded_tach_plugin",
+        "hermes_loaded_velo_plugin",
         REPO_ROOT / "__init__.py",
     )
     assert spec is not None and spec.loader is not None
@@ -403,10 +389,10 @@ def test_root_directory_plugin_entrypoint_loads_like_hermes(tmp_path: Path) -> N
     ctx = FakePluginContext(data_dir=tmp_path / "data")
     plugin = module.register(ctx, env={})
     try:
-        assert isinstance(plugin, TachPlugin)
+        assert isinstance(plugin, VeloPlugin)
         assert "pre_llm_call" in ctx.hooks
         assert "post_llm_call" in ctx.hooks
         assert "transform_llm_output" in ctx.hooks
-        assert "tach" in ctx.commands
+        assert "velo" in ctx.commands
     finally:
         plugin.close(timeout=2.0)

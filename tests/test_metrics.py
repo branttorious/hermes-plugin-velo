@@ -1,4 +1,4 @@
-"""Unit tests for timing math, token extraction, BPE estimation, footers, and /tach reports."""
+"""Unit tests for timing math, token extraction, BPE estimation, footers, and /velo reports."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tach.metrics import (
+from velo.metrics import (
     TokenUsage,
     TurnState,
     compute_turn_metrics,
@@ -251,10 +251,12 @@ def test_summary_and_last_reports_render_markdown() -> None:
     )
     metrics = compute_turn_metrics(state, t_end=2.2, usage=TokenUsage(completion_tokens=120))
     last_md = format_last_report(metrics)
+    assert "Velo — Last Turn" in last_md
     assert "deepseek-flash" in last_md
     assert "60.0 tok/s" in last_md
     assert "200ms" in last_md
 
     table_md = format_summary_report([metrics.to_dict()])
+    assert "Velo — Model Performance Summary" in table_md
     assert "| `deepseek-flash` | 1 |" in table_md
     assert "60.0" in table_md

@@ -1,4 +1,4 @@
-"""Hermes Agent lifecycle hooks, /tach command, and plugin registration."""
+"""Hermes Agent lifecycle hooks, /velo command, and plugin registration."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
-from .config import TachConfig, load_config
+from .config import VeloConfig, load_config
 from .logger import AsyncJsonlWriter
 from .metrics import (
     TurnMetrics,
@@ -60,12 +60,12 @@ def _extract_delta_text(payload: Mapping[str, Any]) -> str:
     return ""
 
 
-class TachPlugin:
+class VeloPlugin:
     """Lightweight LLM performance tachometer for Hermes Agent."""
 
     def __init__(
         self,
-        config: TachConfig,
+        config: VeloConfig,
         data_dir: Path,
         *,
         clock: Callable[[], float] = time.perf_counter,
@@ -76,15 +76,10 @@ class TachPlugin:
         self._clock = clock
         self._lock = threading.Lock()
 
-        # In-flight LLM call timing states keyed by (session_id, turn_id).
         self._inflight: OrderedDict[tuple[str, Optional[str]], TurnState] = OrderedDict()
-        # Most recent active key per session_id for hooks that omit turn_id.
         self._latest_key_by_session: dict[str, tuple[str, Optional[str]]] = {}
-        # Completed metrics awaiting optional footer injection in transform_llm_output.
         self._pending_footer: OrderedDict[str, TurnMetrics] = OrderedDict()
-        # Most recent completed TurnMetrics overall (for /tach last & testing).
         self._last_metrics: Optional[TurnMetrics] = None
-        # Bounded in-memory session metrics for /tach summary.
         self._session_records: list[dict[str, Any]] = []
 
         self.registered_hooks: list[str] = []
@@ -356,7 +351,6 @@ class TachPlugin:
             if metrics is None and session == _DEFAULT_SESSION and len(self._pending_footer) == 1:
                 _, metrics = self._pending_footer.popitem(last=True)
 
-            # Support runtimes where transform_llm_output fires before post_llm_call.
             if metrics is None:
                 _, state = self._find_inflight_locked(kwargs)
                 if state is not None and not state.footer_emitted:
@@ -403,14 +397,14 @@ class TachPlugin:
                     if isinstance(parsed, dict):
                         records.append(parsed)
         except Exception as exc:
-            logger.warning("tach: failed to read history from %s: %s", path, exc)
+            logger.warning("velo: failed to read history from %s: %s", path, exc)
             return []
         if len(records) > limit:
             return records[-limit:]
         return records
 
     def handle_command(self, raw_args: str = "", *args: Any, **kwargs: Any) -> str:
-        """Handle the ``/tach [last | history | reset]`` slash command."""
+        """Handle the ``/velo [last | history | reset]`` slash command."""
         sub = (raw_args or "").strip().lower().split()
         cmd = sub[0] if sub else "summary"
 
@@ -421,24 +415,23 @@ class TachPlugin:
             with self._lock:
                 self._session_records.clear()
                 self._last_metrics = None
-            return "Cleared in-memory `tach` session stats (historical JSONL log preserved)."
+            return "Cleared in-memory `velo` session stats (historical JSONL log preserved)."
 
         if cmd in ("history", "all", "log"):
             self.flush(timeout=1.0)
             records = self._read_jsonl_history()
-            return format_summary_report(records, title="Tach — All-Time Model Leaderboard")
+            return format_summary_report(records, title="Velo — All-Time Model Leaderboard")
 
         with self._lock:
             records = list(self._session_records)
         if not records:
-            # Fall back to JSONL history if session just started.
             history = self._read_jsonl_history()
             if history:
-                return format_summary_report(history, title="Tach — Model Leaderboard (History)")
-        return format_summary_report(records, title="Tach — Session Performance")
+                return format_summary_report(history, title="Velo — Model Leaderboard (History)")
+        return format_summary_report(records, title="Velo — Session Performance")
 
-    def bind(self, ctx: Any) -> "TachPlugin":
-        """Register tach lifecycle hooks and /tach command onto a Hermes PluginContext."""
+    def bind(self, ctx: Any) -> "VeloPlugin":
+        """Register velo lifecycle hooks and /velo command onto a Hermes PluginContext."""
         register_hook = getattr(ctx, "register_hook", None)
         if not callable(register_hook):
             raise TypeError("PluginContext must expose a callable register_hook(name, callback)")
@@ -469,7 +462,7 @@ class TachPlugin:
                 self.registered_hooks.append(hook_name)
                 tool_ok += 1
             except (ValueError, KeyError, NotImplementedError) as exc:
-                logger.debug("tach: tool hook %r not supported by host (%s)", hook_name, exc)
+                logger.debug("velo: tool hook %r not supported by host (%s)", hook_name, exc)
         self.tool_hooks_supported = tool_ok == len(tool_map)
 
         stream_ok = 0
@@ -480,19 +473,18 @@ class TachPlugin:
                 stream_ok += 1
             except (ValueError, KeyError, NotImplementedError) as exc:
                 logger.debug(
-                    "tach: streaming hook %r not supported by host (%s); falling back to non-streaming timing",
+                    "velo: streaming hook %r not supported by host (%s); falling back to non-streaming timing",
                     hook_name,
                     exc,
                 )
         self.streaming_hooks_supported = stream_ok == len(stream_map)
 
-        # Register optional /tach slash command defensively across Hermes versions.
         for method_name in ("register_command", "register_slash_command"):
             register_cmd = getattr(ctx, method_name, None)
             if callable(register_cmd):
                 try:
                     register_cmd(
-                        name="tach",
+                        name="velo",
                         handler=self.handle_command,
                         description="Show LLM tok/s, TTFT, and model benchmark stats.",
                         args_hint="[last | history | reset]",
@@ -501,13 +493,13 @@ class TachPlugin:
                     break
                 except TypeError:
                     try:
-                        register_cmd("tach", self.handle_command)
+                        register_cmd("velo", self.handle_command)
                         self.command_registered = True
                         break
                     except Exception as exc:
-                        logger.debug("tach: %s failed: %s", method_name, exc)
+                        logger.debug("velo: %s failed: %s", method_name, exc)
                 except Exception as exc:
-                    logger.debug("tach: %s failed: %s", method_name, exc)
+                    logger.debug("velo: %s failed: %s", method_name, exc)
 
         return self
 
@@ -518,8 +510,8 @@ def register(
     clock: Callable[[], float] = time.perf_counter,
     env: Optional[Mapping[str, str]] = None,
     config_overrides: Optional[Mapping[str, Any]] = None,
-) -> TachPlugin:
+) -> VeloPlugin:
     """Hermes Agent plugin entry point."""
     config, data_dir = load_config(ctx, env=env, overrides=config_overrides)
-    plugin = TachPlugin(config=config, data_dir=data_dir, clock=clock)
+    plugin = VeloPlugin(config=config, data_dir=data_dir, clock=clock)
     return plugin.bind(ctx)

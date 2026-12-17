@@ -1,4 +1,4 @@
-"""Non-blocking background JSONL writer for tach performance metrics."""
+"""Non-blocking background JSONL writer for velo performance metrics."""
 
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ class AsyncJsonlWriter:
                 return
             thread = threading.Thread(
                 target=self._run,
-                name="tach-jsonl-writer",
+                name="velo-jsonl-writer",
                 daemon=True,
             )
             thread.start()
@@ -142,4 +142,4 @@ class AsyncJsonlWriter:
                 self._written_count += 1
             except Exception as exc:
                 self._error_count += 1
-                logger.warning("tach: failed to append metrics record to %s: %s", self.path, exc)
+                logger.warning("velo: failed to append metrics record to %s: %s", self.path, exc)

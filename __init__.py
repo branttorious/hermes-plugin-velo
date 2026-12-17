@@ -1,6 +1,6 @@
-"""Hermes Agent directory-plugin entry point for tach.
+"""Hermes Agent directory-plugin entry point for velo.
 
-When Hermes loads this repository directly from ``~/.hermes/plugins/tach/``,
+When Hermes loads this repository directly from ``~/.hermes/plugins/velo/``,
 it imports this module and invokes ``register(ctx)``.
 """
 
@@ -14,14 +14,14 @@ _ROOT = str(Path(__file__).resolve().parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from tach import PLUGIN_VERSION, TachConfig, TachPlugin, TurnMetrics, register as _register
+from velo import PLUGIN_VERSION, TurnMetrics, VeloConfig, VeloPlugin, register as _register
 
 __version__ = PLUGIN_VERSION
 
 
-def register(ctx: Any, **kwargs: Any) -> TachPlugin:
-    """Register the tach plugin with Hermes Agent."""
+def register(ctx: Any, **kwargs: Any) -> VeloPlugin:
+    """Register the velo plugin with Hermes Agent."""
     return _register(ctx, **kwargs)
 
 
-__all__ = ["__version__", "TachConfig", "TachPlugin", "TurnMetrics", "register"]
+__all__ = ["__version__", "VeloConfig", "VeloPlugin", "TurnMetrics", "register"]
